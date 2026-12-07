@@ -22,6 +22,17 @@ memimagemove(void *from, void *to)
 	md->bdata = (uchar*)md->base+sizeof(Memdata*)+sizeof(ulong);
 }
 
+/* depth of a colour or buffer descriptor */
+static int
+memchandepth(u32int chan)
+{
+	int d;
+
+	if((d = chantodepth(chan)) == 0)
+		d = buftodepth(chan);
+	return d;
+}
+
 Memimage*
 allocmemimaged(Rectangle r, u32int chan, Memdata *md, void *X)
 {
@@ -33,7 +44,7 @@ allocmemimaged(Rectangle r, u32int chan, Memdata *md, void *X)
 		werrstr("bad rectangle %R", r);
 		return nil;
 	}
-	if((d = chantodepth(chan)) == 0) {
+	if((d = memchandepth(chan)) == 0) {
 		werrstr("bad channel descriptor %.8lux", chan);
 		return nil;
 	}
@@ -75,7 +86,7 @@ _allocmemimage(Rectangle r, u32int chan)
 	Memdata *md;
 	Memimage *i;
 
-	if((d = chantodepth(chan)) == 0) {
+	if((d = memchandepth(chan)) == 0) {
 		werrstr("bad channel descriptor %.8lux", chan);
 		return nil;
 	}
@@ -168,14 +179,22 @@ memsetchan(Memimage *i, u32int chan)
 	u32int cc;
 	int bytes;
 
-	if((d = chantodepth(chan)) == 0) {
+	if((d = memchandepth(chan)) == 0) {
 		werrstr("bad channel descriptor");
 		return -1;
 	}
 
 	i->depth = d;
 	i->chan = chan;
-	i->flags &= ~(Fgrey|Falpha|Fcmap|Fbytes);
+	i->flags &= ~(Fgrey|Falpha|Fcmap|Fbytes|Fbuf);
+	if(isbufchan(chan)){
+		/* buffers do not fill shift, mask and nbits */
+		i->flags |= Fbuf;
+		for(k=0; chan; chan>>=8)
+			k++;
+		i->nchan = k;
+		return 0;
+	}
 	bytes = 1;
 	for(cc=chan, j=0, k=0; cc; j+=NBITS(cc), cc>>=8, k++){
 		t=TYPE(cc);

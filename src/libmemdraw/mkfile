@@ -6,6 +6,7 @@ OFILES=\
 	alloc.$O\
 	alloc-stub.$O\
 	arc.$O\
+	bufcopy.$O\
 	cload.$O\
 	cload-stub.$O\
 	cmap.$O\

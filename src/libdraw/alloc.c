@@ -27,6 +27,8 @@ _allocimage(Image *ai, Display *d, Rectangle r, u32int chan, int repl, u32int va
 	}
 
 	depth = chantodepth(chan);
+	if(depth == 0)
+		depth = buftodepth(chan);
 	if(depth == 0){
 		err = "bad channel descriptor";
     Error:
@@ -155,6 +157,8 @@ namedimage(Display *d, char *name)
 	}
 	i->chan = chan;
 	i->depth = chantodepth(chan);
+	if(i->depth == 0)
+		i->depth = buftodepth(chan);
 	i->repl = atoi(buf+3*12);
 	i->r.min.x = atoi(buf+4*12);
 	i->r.min.y = atoi(buf+5*12);

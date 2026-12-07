@@ -37,7 +37,8 @@ enum {
 	Fgrey	= 1<<2,	/* is grey */
 	Falpha	= 1<<3,	/* has explicit alpha */
 	Fcmap	= 1<<4,	/* has cmap channel */
-	Fbytes	= 1<<5	/* has only 8-bit channels */
+	Fbytes	= 1<<5,	/* has only 8-bit channels */
+	Fbuf	= 1<<6	/* is a buffer (depth), refused by draw */
 };
 
 struct Memimage
@@ -137,6 +138,7 @@ extern uchar*		byteaddr(Memimage*, Point);
 extern int		drawclip(Memimage*, Rectangle*, Memimage*, Point*,
 				Memimage*, Point*, Rectangle*, Rectangle*);
 extern void		memfillcolor(Memimage*, u32int);
+extern int		membufcopy(Memimage*, Rectangle, Memimage*, Point);
 extern int		memsetchan(Memimage*, u32int);
 extern u32int		pixelbits(Memimage*, Point);
 

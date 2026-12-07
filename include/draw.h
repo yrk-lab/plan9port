@@ -120,6 +120,9 @@ enum {
 	CAlpha,
 	CMap,
 	CIgnore,
+
+	/* buffer channels: not colours, refused by draw */
+	CDepth,		/* z */
 	NChan
 };
 
@@ -146,12 +149,19 @@ enum {
 	ARGB32	= CHAN4(CAlpha, 8, CRed, 8, CGreen, 8, CBlue, 8),	/* stupid VGAs */
 	ABGR32	= CHAN4(CAlpha, 8, CBlue, 8, CGreen, 8, CRed, 8),
 	XRGB32  = CHAN4(CIgnore, 8, CRed, 8, CGreen, 8, CBlue, 8),
-	XBGR32  = CHAN4(CIgnore, 8, CBlue, 8, CGreen, 8, CRed, 8)
+	XBGR32  = CHAN4(CIgnore, 8, CBlue, 8, CGreen, 8, CRed, 8),
+
+	/* depth buffers */
+	Z16	= CHAN2(CDepth, 8, CDepth, 8),
+	Z24X8	= CHAN4(CDepth, 8, CDepth, 8, CDepth, 8, CIgnore, 8),
+	ZAUTO	= CHAN4(CDepth, 8, CDepth, 8, CDepth, 8, CDepth, 8)
 };
 
 extern	char*	chantostr(char*, u32int);
 extern	u32int	strtochan(char*);
 extern	int		chantodepth(u32int);
+extern	int		buftodepth(u32int);
+extern	int		isbufchan(u32int);
 
 struct	Point
 {

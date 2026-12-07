@@ -232,6 +232,9 @@ drawclip(Memimage *dst, Rectangle *r, Memimage *src, Point *p0, Memimage *mask, 
 
 	if(r->min.x>=r->max.x || r->min.y>=r->max.y)
 		return 0;
+	/* buffers are not colours; membufcopy copies them */
+	if((dst->flags|src->flags)&Fbuf || (mask != nil && mask->flags&Fbuf))
+		return 0;
 	splitcoords = (p0->x!=p1->x) || (p0->y!=p1->y);
 	/* clip to destination */
 	rmin = r->min;
@@ -2537,7 +2540,13 @@ _memfillcolor(Memimage *i, u32int val)
 	if(val == DNofill)
 		return;
 
-	bits = _rgbatoimg(i, val);
+	if(i->flags&Fbuf){
+		/* stored raw: the low depth bits, replicated */
+		bits = val;
+		if(i->depth < 32)
+			bits &= (1<<i->depth)-1;
+	}else
+		bits = _rgbatoimg(i, val);
 	switch(i->depth){
 	case 24:	/* 24-bit images suck */
 		for(y=i->r.min.y; y<i->r.max.y; y++)

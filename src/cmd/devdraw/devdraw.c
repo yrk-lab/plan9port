@@ -552,6 +552,24 @@ drawimage(Client *client, uchar *a)
 	return d->image;
 }
 
+/* a buffer (depth) image, which draw refuses as a colour */
+static int
+isbuf(Memimage *i)
+{
+	return i != nil && (i->flags&Fbuf) != 0;
+}
+
+/* a mask that lets every pixel through */
+static int
+isopaque(Memimage *m)
+{
+	if(m == memopaque)
+		return 1;
+	if(!(m->flags&Frepl) || Dx(m->r) != 1 || Dy(m->r) != 1)
+		return 0;
+	return (_imgtorgba(m, pixelbits(m, m->r.min)) & 0xFF) == 0xFF;
+}
+
 static void
 drawrectangle(Rectangle *r, uchar *a)
 {
@@ -695,7 +713,7 @@ draw_datawrite(Client *client, void *v, int n)
 				if(!dscrn)
 					goto Enodrawscreen;
 				scrn = dscrn->screen;
-				if(repl || chan!=scrn->image->chan){
+				if(repl || chan!=scrn->image->chan || isbufchan(chan)){
 					err = "image parameters incompatibile with screen";
 					goto error;
 				}
@@ -769,6 +787,8 @@ draw_datawrite(Client *client, void *v, int n)
 			dsrc = drawlookup(client, BGLONG(a+9), 1);
 			if(ddst==0 || dsrc==0)
 				goto Enodrawimage;
+			if(isbuf(ddst->image) || isbuf(dsrc->image))
+				goto Emisbuf;
 			if(drawinstallscreen(client, 0, dstid, ddst, dsrc, a[13]) == 0)
 				goto Edrawmem;
 			continue;
@@ -806,6 +826,13 @@ draw_datawrite(Client *client, void *v, int n)
 			drawpoint(&p, a+29);
 			drawpoint(&q, a+37);
 			op = drawclientop(client);
+			if(isbuf(dst) || isbuf(src) || isbuf(mask)){
+				/* only a raw copy (§2.1) */
+				if(dst->chan != src->chan || op != S || isbuf(mask) || !isopaque(mask))
+					goto Emisbuf;
+				membufcopy(dst, r, src, p);
+				continue;
+			}
 			memdraw(dst, r, src, p, mask, q, op);
 			dstflush(client, dstid, dst, r);
 			continue;
@@ -829,6 +856,8 @@ draw_datawrite(Client *client, void *v, int n)
 			src = drawimage(client, a+5);
 			if(!dst || !src)
 				goto Enodrawimage;
+			if(isbuf(dst) || isbuf(src))
+				goto Emisbuf;
 			drawpoint(&p, a+9);
 			e0 = BGLONG(a+17);
 			e1 = BGLONG(a+21);
@@ -898,6 +927,8 @@ draw_datawrite(Client *client, void *v, int n)
 				err = "can't use window as font";
 				goto error;
 			}
+			if(isbuf(font->image))
+				goto Emisbuf;
 			ni = BGLONG(a+5);
 			if(ni<=0 || ni>4096){
 				err = "bad font size (4096 chars max)";
@@ -1000,6 +1031,8 @@ draw_datawrite(Client *client, void *v, int n)
 			src = drawimage(client, a+5);
 			if(!src)
 				goto Enodrawimage;
+			if(isbuf(src))
+				goto Emisbuf;
 			ci = BGSHORT(a+9);
 			if(ci >= font->nfchar)
 				goto Eindex;
@@ -1034,6 +1067,8 @@ draw_datawrite(Client *client, void *v, int n)
 			src = drawimage(client, a+33);
 			if(!dst || !src)
 				goto Enodrawimage;
+			if(isbuf(dst) || isbuf(src))
+				goto Emisbuf;
 			drawpoint(&sp, a+37);
 			op = drawclientop(client);
 			memline(dst, p, q, e0, e1, j, src, sp, op);
@@ -1181,6 +1216,8 @@ draw_datawrite(Client *client, void *v, int n)
 			src = drawimage(client, a+19);
 			if(!dst || !src)
 				goto Enodrawimage;
+			if(isbuf(dst) || isbuf(src))
+				goto Emisbuf;
 			drawpoint(&sp, a+23);
 			drawpoint(&p, a+31);
 			ni++;
@@ -1283,6 +1320,8 @@ draw_datawrite(Client *client, void *v, int n)
 			src = drawimage(client, a+5);
 			if(!dst || !src)
 				goto Enodrawimage;
+			if(isbuf(dst) || isbuf(src))
+				goto Emisbuf;
 			font = drawlookup(client, BGLONG(a+9), 1);
 			if(font == 0)
 				goto Enodrawimage;
@@ -1304,6 +1343,10 @@ draw_datawrite(Client *client, void *v, int n)
 				l = drawimage(client, a+47);
 				if(!l)
 					goto Enodrawimage;
+				if(isbuf(l)){
+					dst->clipr = clipr;
+					goto Emisbuf;
+				}
 				drawpoint(&q, a+51);
 				r.min.x = p.x;
 				r.min.y = p.y-font->ascent;
@@ -1441,6 +1484,9 @@ Enodrawimage:
 	goto error;
 Enodrawscreen:
 	err = "unknown id for draw screen";
+	goto error;
+Emisbuf:
+	err = "misused buffer";
 	goto error;
 Eshortdraw:
 	err = "short draw message";
