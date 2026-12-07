@@ -1,6 +1,6 @@
 .TH MEMLAYER 3
 .SH NAME
-memdraw, memlalloc, memldelete, memlexpose, memlfree, memlhide, memline, memlnorefresh, memload, memunload, memlorigin, memlsetrefresh, memltofront, memltofrontn, memltorear, memltorearn \- windows of memory-resident images
+memdraw, memlalloc, memldelete, memlexpose, memlfree, memlhide, memline, memlnorefresh, memload, memunload, memlorigin, memlsetrefresh, memltofront, memltofrontn, memltorear, memltorearn, memltriangles \- windows of memory-resident images
 .SH SYNOPSIS
 .nf
 .B #include <u.h>
@@ -94,6 +94,12 @@ int	memunload(Memimage *i, Rectangle r,
 .br
 .B
 		uchar *buf, int n)
+.PP
+.B
+void	memltriangles(Memimage *dst, Memimage *zbuf, Memimage *src,
+.br
+.B
+		Point sp, Vertex *v, int n, u32int mode, int op)
 .PP
 .SH DESCRIPTION
 These functions build upon the
@@ -260,15 +266,17 @@ When a window is created, its logical and physical coordinates are the same, so
 .EE
 would be a no-op.
 .PP
-.I Memdraw
-and
+.IR Memdraw ,
 .I memline
+and
+.I memltriangles
 are implemented in the layer library but provide the main entry points for drawing on
 memory-resident windows.
 They have the signatures of
-.I memimagedraw
-and
+.IR memimagedraw ,
 .I memimageline
+and
+.I memtriangles
 (see
 .MR memdraw 3 )
 but accept

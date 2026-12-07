@@ -1,7 +1,8 @@
 .TH DRAW 3
 .SH NAME
 Image, draw, drawop, gendraw, gendrawop, drawreplxy, drawrepl,
-replclipr, line, lineop, poly, polyop, fillpoly, fillpolyop, bezier, bezierop,
+replclipr, line, lineop, poly, polyop, fillpoly, fillpolyop,
+triangles, trianglesop, Vertex, bezier, bezierop,
 bezspline, bezsplineop, bezsplinepts, fillbezier, fillbezierop, 
 fillbezspline, fillbezsplineop, ellipse, ellipseop, 
 fillellipse, fillellipseop, arc, arcop, fillarc, fillarcop, 
@@ -99,6 +100,20 @@ void	fillpoly(Image *dst, Point *p, int np, int wind,
 .PB
 void	fillpolyop(Image *dst, Point *p, int np, int wind,
 		Image *src, Point sp, Drawop op)
+.PB
+typedef struct Vertex {
+	Point	xy;	/* 28.4 */
+	u32int	z;	/* 0.32, 0 nearest */
+	u32int	q;	/* 0.32, 1/w scaled by the client, > 0 */
+	Point	uv;	/* 16.16 texels from sp */
+	u32int	c;	/* RGBA32, premultiplied */
+} Vertex;
+.PB
+int	triangles(Image *dst, Image *zbuf, Image *src, Point sp,
+		Vertex *v, int n, ulong mode)
+.PB
+int	trianglesop(Image *dst, Image *zbuf, Image *src, Point sp,
+		Vertex *v, int n, ulong mode, Drawop op)
 .PB
 int	bezier(Image *dst, Point p0, Point p1, Point p2, Point p3,
 		int end0, int end1, int radius, Image *src, Point sp)
@@ -581,6 +596,118 @@ a pixel is inside if the winding number is odd.
 Complementary values (0 or ~1) cause outside pixels to be filled.
 The meaning of other values is undefined.
 The polygon is closed with a line if necessary.
+.TP
+\f5triangles(\f2dst\fP, \f2zbuf\fP, \f2src\fP, \f2sp\fP, \f2v\fP, \f2n\fP, \f2mode\fP)
+.I Triangles
+draws the
+.IR n /3
+triangles
+.IR v [0..2],
+.IR v [3..5],
+\&... into
+.IR dst ;
+.I n
+must be a multiple of 3.
+A vertex's
+.B xy
+is in the coordinates of
+.IR dst ,
+with 4 fractional bits, in [\-2^30, 2^30).
+A pixel is drawn if its centre is inside the triangle,
+or on a top or left edge.
+Each pixel takes
+.I src
+at
+.IR sp + uv ,
+with
+.B uv
+in texels with 16 fractional bits,
+times the color
+.B c
+channel by channel.
+.BR z ,
+.B c
+and
+.B uv
+are interpolated across the triangle;
+.B uv
+perspective-correct by
+.BR q ,
+which is 1/\fIw\fP scaled so that the largest
+.B q
+of a triangle is near 2^32.
+Equal
+.B c
+on the three vertices draws a flat triangle,
+equal
+.B q
+an affine one, and equal
+.B uv
+one sample of
+.IR src ,
+which is how a plain color is drawn from a replicated 1\(mu1
+.IR src .
+.IP
+.I Zbuf
+is nil or a depth buffer, an image of channel
+.BR Z16 ,
+.B Z24X8
+or
+.BR ZAUTO
+(see
+.MR allocimage 3 ),
+anchored so that
+.IB zbuf ->r.min
+lies under
+.IB dst ->r.min .
+It must cover the pixels of
+.I dst
+whose centres lie in the bounding box of the vertices.
+The low 3 bits of
+.I mode
+are the depth test, a set of relations
+.BR Zless ,
+.B Zequal
+and
+.BR Zgreater ,
+of which one must hold for a pixel to be drawn;
+.B Zwrite
+writes the depth of each pixel drawn.
+.B Zbuf
+is
+.BR Zless|Zwrite .
+.B Noback
+and
+.B Nofront
+skip triangles facing away from or towards the viewer:
+counter-clockwise on the screen is the front, or clockwise with
+.BR Tcw .
+.B Tsmooth
+samples
+.I src
+bilinearly; otherwise the nearest texel is taken.
+Under
+.BR SoverD ,
+a pixel that is 0 (transparent black) changes neither
+.I dst
+nor the depth buffer, so cut-out textures are drawn correctly;
+every
+.B Drawop
+saturates each channel at 255.
+.IP
+.I Triangles
+returns 0, or \-1 if
+.I n
+is not a multiple of 3.
+The server may refuse the message: a server without triangles
+fails the next flush with
+.LR "bad draw command" .
+A client can find out once per display by flushing,
+calling
+.I triangles
+with
+.I n
+= 0, which draws nothing, and flushing again.
 .TP
 \f5bezier(\f2dst\fP, \f2a\fP, \f2b\fP, \f2c\fP, \f2d\fP, \f2end0\fP, \f2end1\fP, \f2thick\fP, \f2src\fP, \f2sp\fP)
 .I Bezier

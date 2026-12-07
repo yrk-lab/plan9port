@@ -22,6 +22,7 @@ memarc,
 mempoly,
 memellipse,
 memfillpoly,
+memtriangles,
 memimageline,
 memimagedraw,
 drawclip,
@@ -34,7 +35,8 @@ memsubfontwidth,
 getmemdefont,
 memimagestring,
 iprint,
-hwdraw \- drawing routines for memory-resident images
+hwdraw,
+hwtriangles \- drawing routines for memory-resident images
 .SH SYNOPSIS
 .nf
 .B #include <u.h>
@@ -131,6 +133,8 @@ void	memellipse(Memimage *dst, Point c, int a, int b,
 	   int thick, Memimage *src, Point sp, Drawop op)
 void	memfillpoly(Memimage *dst, Point *p, int np, int wind,
 		   Memimage *src, Point sp, Drawop op)
+void	memtriangles(Memimage *dst, Memimage *zbuf, Memimage *src,
+	   Point sp, Vertex *v, int n, u32int mode, int op)
 void	memimageline(Memimage *dst, Point p0, Point p1, int end0,
 	   int end1, int radius, Memimage *src, Point sp, Drawop op)
 void	memimagedraw(Memimage *dst, Rectangle r, Memimage *src,
@@ -332,6 +336,7 @@ described in
 .IR mempoly ,
 .IR memellipse ,
 .IR memfillpoly ,
+.IR memtriangles ,
 .IR memimageline ,
 and
 .I memimagedraw
@@ -340,6 +345,7 @@ are identical to the
 .IR poly ,
 .IR ellipse ,
 .IR fillpoly ,
+.IR triangles ,
 .IR line ,
 and
 .IR gendraw ,
@@ -421,6 +427,17 @@ and return 1.
 If it cannot satisfy the request, it should return 0.
 This allows (for instance) the kernel to take advantage
 of hardware acceleration.
+.I Hwtriangles
+is the same for
+.IR memtriangles ,
+given a
+.B Memtriparam
+whose
+.B r
+is the area being drawn.
+.I Memtriangles
+computes depth and color exactly; perspective texture coordinates
+are exact at most 16 pixels apart and within \(14 texel between.
 .I Iprint
 should format and print its arguments;
 it is given much debugging output when

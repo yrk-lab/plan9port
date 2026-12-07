@@ -125,6 +125,26 @@ Representative useful values of color are predefined:
 .BR DWhite ,
 .BR DRed ,
 and so on.
+Depth buffers for
+.I triangles
+(see
+.MR draw 3 )
+are images of channel
+.BR Z16 ,
+.B Z24X8
+or
+.BR ZAUTO ,
+which keep the top 16, 24 or, as the server chooses, up to 32
+bits of each depth.
+They can be loaded, read, freed and named,
+and drawn only to each other with
+.BR S ,
+an opaque mask and the same channel;
+.I col
+fills them with its low bits, so
+.B 0xFFFFFFFF
+clears a depth buffer to farthest.
+.PP
 Colors are specified by 32-bit numbers comprising,
 from most to least significant byte,
 8-bit values for red, green, blue, and alpha.
