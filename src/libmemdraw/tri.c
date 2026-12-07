@@ -59,6 +59,7 @@ enum
 	Frac	= 1<<16,
 	Chunk	= 64,	/* pixels a span loop does at a time */
 	Edge	= 8,	/* perspective u within this of a texel edge is checked */
+	Short	= 8,	/* a shorter span divides at every pixel, not in pieces */
 
 	Fgen	= 0,	/* pixel formats with fast paths */
 	Frgba,
@@ -628,6 +629,83 @@ moveto(Tri *t, vlong x)
 	t->x = x;
 }
 
+/*
+ * 1: perspective u, v computed at every pixel, exact for nearest
+ * sampling, as draw3d's tests want; 0: in pieces (m2.md §5)
+ */
+int memtriexact;
+
+/*
+ * Perspective in pieces (m2.md §5): u at the ends of a piece of at
+ * most 16 pixels, linear in between. A piece is halved while
+ * |Δu|·|ΔD| > 4·min(D)·¼ texel, which keeps it within ¼ texel of
+ * the projective u, inside §5.5's ½.
+ */
+static int
+bent(vlong ua, vlong ub, uvlong da, uvlong db)
+{
+	uvlong du, dd, m;
+	int t;
+
+	du = ua < ub ? ub-ua : ua-ub;
+	if(du >= 1ULL<<32)
+		return 1;
+	t = nbits(da > db ? da : db) - 32;
+	if(t > 0){
+		da >>= t;
+		db >>= t;
+	}
+	dd = da < db ? db-da : da-db;
+	m = da < db ? da : db;
+	return du*dd > m*Frac;
+}
+
+/* samples at pixels [a, a+l) of a chunk, l a power of 2, from u, v at a and a+l */
+static void
+piece(Tri *t, u32int *frag, uchar *ok, uvlong *nu, uvlong *nv, uvlong *dd, int a, int l, vlong ua, vlong va, vlong ub, vlong vb)
+{
+	vlong um, vm, du, dv;
+	int i, m, sh;
+
+	if(l > 1 && (bent(ua, ub, dd[a], dd[a+l]) || bent(va, vb, dd[a], dd[a+l]))){
+		m = a + l/2;
+		um = persp(nu[m], dd[m]);
+		vm = persp(nv[m], dd[m]);
+		piece(t, frag, ok, nu, nv, dd, a, l/2, ua, va, um, vm);
+		piece(t, frag, ok, nu, nv, dd, m, l/2, um, vm, ub, vb);
+		return;
+	}
+	for(sh=0; 1<<sh < l; sh++)
+		;
+	du = ub - ua;
+	dv = vb - va;
+	for(i=0; i<l; i++)
+		if(ok[a+i])
+			frag[a+i] = sample(t, ua + (du*i >> sh), va + (dv*i >> sh));
+}
+
+/* the samples of a chunk of n pixels, in pieces */
+static void
+pieces(Tri *t, u32int *frag, uchar *ok, uvlong *nu, uvlong *nv, uvlong *dd, int n)
+{
+	vlong ua, va, ub, vb;
+	int a, l;
+
+	ua = persp(nu[0], dd[0]);
+	va = persp(nv[0], dd[0]);
+	for(a=0; a<n-1; a+=l){
+		for(l=16; a+l > n-1; l >>= 1)
+			;
+		ub = persp(nu[a+l], dd[a+l]);
+		vb = persp(nv[a+l], dd[a+l]);
+		piece(t, frag, ok, nu, nv, dd, a, l, ua, va, ub, vb);
+		ua = ub;
+		va = vb;
+	}
+	if(ok[n-1])
+		frag[n-1] = sample(t, ua, va);
+}
+
 /* a ratio being stepped along a span, in local variables */
 typedef struct Lin Lin;
 struct Lin
@@ -667,6 +745,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	static Lin zero;
 	Lin z, cr, cg, cb, ca, u, v, d;
 	u32int zf[Chunk], frag[Chunk];
+	uvlong nu[Chunk], nv[Chunk], dd[Chunk];
 	uchar ok[Chunk];
 	uchar *dp, *zp;
 	u32int zv, zmask, s, c, f, fc, fill;
@@ -699,7 +778,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	}
 	tex = !t->one;
 	isp = tex && t->persp;
-	exact = isp && !(t->mode&Tsmooth);
+	exact = isp && memtriexact;
 	if(tex){
 		lin(&u, &t->r[Ru]);
 		lin(&v, &t->r[Rv]);
@@ -757,13 +836,24 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 		/* the fragments: the samples where the test passed, times the colour */
 		if(!tex)
 			;
-		else if(isp)
+		else if(isp && !exact && n >= Short){
+			for(i=0; i<n; i++){
+				frag[i] = 0;
+				nu[i] = u.q;
+				nv[i] = v.q;
+				dd[i] = d.q;
+				lstep(&u);
+				lstep(&v);
+				lstep(&d);
+			}
+			pieces(t, frag, ok, nu, nv, dd, n);
+		}else if(isp)
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i]){
 					uu = persp(u.q, d.q);
 					vv = persp(v.q, d.q);
-					if(exact){
+					if(exact && !(t->mode&Tsmooth)){
 						if(((uu+Edge) & (Frac-1)) < 2*Edge)
 							uu = exactu(t, x+i, y, uu, 0);
 						if(((vv+Edge) & (Frac-1)) < 2*Edge)

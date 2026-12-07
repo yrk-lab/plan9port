@@ -18,3 +18,5 @@ void	wzero(Wide*);
 void	wmuladd(Wide*, vlong, vlong);
 void	waddv(Wide*, vlong);
 void	wdiv(Wide*, uvlong, uvlong*, uvlong*);
+
+extern int	memtriexact;	/* tri.c: perspective exact at every pixel */
