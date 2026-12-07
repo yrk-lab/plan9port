@@ -85,6 +85,7 @@ struct Tri
 	vlong	ex[3];	/* their steps */
 	vlong	ey[3];
 	uvlong	area;	/* twice the area, 28.4² */
+	int	ebits;	/* every |e|, |ex|, |ey| < 2^ebits */
 	vlong	x0, y0;
 	vlong	x;	/* where the ratios are, on the row */
 
@@ -145,6 +146,24 @@ mulrgba(u32int s, u32int c)
 		return s;
 	return calc11(s>>24, c>>24)<<24 | calc11(s>>16&0xFF, c>>16&0xFF)<<16
 		| calc11(s>>8&0xFF, c>>8&0xFF)<<8 | calc11(s&0xFF, c&0xFF);
+}
+
+/* s over d, saturating (Q30) */
+static u32int
+over(u32int s, u32int d)
+{
+	u32int fd, r, x;
+	int k;
+
+	fd = 255 - (s&0xFF);
+	r = 0;
+	for(k=24; k>=0; k-=8){
+		x = calc12(255, s>>k & 0xFF, fd, d>>k & 0xFF);
+		if(x > 255)
+			x = 255;
+		r |= x<<k;
+	}
+	return r;
 }
 
 /* compositing as memdraw does it with an opaque mask, saturating (Q18, Q30) */
@@ -214,29 +233,24 @@ pixfmt(Memimage *i)
 	return Fgen;
 }
 
-/* a pixel of a fast format as premultiplied 0xRRGGBBAA, and back */
+/*
+ * A pixel of a fast format as premultiplied 0xRRGGBBAA, and back:
+ * a rotation, and alpha 255 or x 0 without an alpha channel.
+ */
+static int frot[] = { [Frgba] 0, [Fxrgb] 8, [Fargb] 8 };
+static u32int fone[] = { [Frgba] 0, [Fxrgb] 0xFF, [Fargb] 0 };
+static u32int fmask[] = { [Frgba] ~0, [Fxrgb] 0x00FFFFFF, [Fargb] ~0 };
+
 static u32int
 fromfmt(int f, u32int v)
 {
-	switch(f){
-	case Fxrgb:
-		return v<<8 | 0xFF;
-	case Fargb:
-		return v<<8 | v>>24;
-	}
-	return v;
+	return ((uvlong)v<<32 | v) >> (32-frot[f]) | fone[f];
 }
 
 static u32int
 tofmt(int f, u32int v)
 {
-	switch(f){
-	case Fxrgb:
-		return v>>8;
-	case Fargb:
-		return v>>8 | v<<24;
-	}
-	return v;
+	return ((uvlong)v<<32 | v) >> frot[f] & fmask[f];
 }
 
 /* the pixel at p as premultiplied 0xRRGGBBAA; alpha 255 without an alpha channel */
@@ -445,17 +459,72 @@ split(Val *v, Wide *w, uvlong den)
 	wdiv(w, den, &v->q, &v->r);
 }
 
-/* (Σ e·f + add)/den at (x0, y0), and its steps */
+static uvlong
+mag(vlong a)
+{
+	return a < 0 ? -(uvlong)a : a;
+}
+
+/* ⌊a/den⌋ and the remainder, in 64 bits */
+static void
+vsplit(Val *v, vlong a, uvlong den)
+{
+	vlong q;
+	int a32, d32, q32, r32;
+
+	if(a == (int)a && den < 1U<<31){
+		/* 32-bit division is the cheaper on most machines */
+		a32 = a;
+		d32 = den;
+		q32 = a32/d32;
+		r32 = a32%d32;
+		if(r32 < 0){
+			q32--;
+			r32 += d32;
+		}
+		v->q = (vlong)q32;
+		v->r = r32;
+		return;
+	}
+	q = fdiv(a, den);
+	v->q = q;
+	v->r = a - q*(vlong)den;
+}
+
+/* Σ e·f + add, when no product or sum can pass 2^63 */
+static vlong
+vsum(vlong *e, vlong *f, vlong add)
+{
+	return e[0]*f[0] + e[1]*f[1] + e[2]*f[2] + add;
+}
+
+/*
+ * (Σ e·f + add)/den at (x0, y0), and its steps. Small triangles
+ * have small e, so the sums usually fit in 64 bits.
+ */
 static void
 setratio(Tri *t, int n, vlong *f, vlong add, uvlong den)
 {
 	Ratio *p;
 	Wide w;
 	Val s;
+	uvlong m;
 	int i;
 
 	p = &t->r[n];
 	p->den = den;
+	m = mag(f[0]) | mag(f[1]) | mag(f[2]);
+	if(t->ebits + nbits(m) + 2 < 63 && mag(add) < 1ULL<<61 && den < 1ULL<<62){
+		vsplit(&p->v, vsum(t->e, f, add), den);
+		vsplit(&s, vsum(t->ex, f, 0), den);
+		p->qx = s.q;
+		p->kx = den - s.r;
+		vsplit(&s, vsum(t->ey, f, 0), den);
+		p->qy = s.q;
+		p->ky = den - s.r;
+		t->act[t->nact++] = n;
+		return;
+	}
 	wzero(&w);
 	for(i=0; i<3; i++)
 		wmuladd(&w, t->e[i], f[i]);
@@ -498,37 +567,45 @@ setbound(Tri *t, int i, int tl)
 	Bound *b;
 	Wide w;
 	Val s;
-	vlong bias, ex, ey;
+	vlong bias, e, ex, ey;
 
 	b = &t->b[i];
 	bias = !tl;
+	e = t->e[i];
 	ex = t->ex[i];
 	ey = t->ey[i];
-	wzero(&w);
 	if(ex == 0){
 		b->kind = Bflat;
-		b->e = t->e[i] - bias;
+		b->e = e - bias;
 		b->ey = ey;
 		return;
 	}
+	wzero(&w);
 	if(ex > 0){
 		/* k ≥ ⌈(bias - e)/ex⌉ = ⌊(bias - e + ex - 1)/ex⌋ */
 		b->kind = Bstart;
 		b->den = ex;
-		waddv(&w, bias + ex - 1);
-		wmuladd(&w, t->e[i], -1);
+		if(t->ebits < 61)
+			vsplit(&b->k, bias + ex - 1 - e, b->den);
+		else{
+			waddv(&w, bias + ex - 1);
+			wmuladd(&w, e, -1);
+			split(&b->k, &w, b->den);
+		}
 		ey = -ey;
 	}else{
 		/* k ≤ ⌊(e - bias)/-ex⌋ */
 		b->kind = Bend;
 		b->den = -ex;
-		waddv(&w, -bias);
-		wmuladd(&w, t->e[i], 1);
+		if(t->ebits < 61)
+			vsplit(&b->k, e - bias, b->den);
+		else{
+			waddv(&w, -bias);
+			wmuladd(&w, e, 1);
+			split(&b->k, &w, b->den);
+		}
 	}
-	split(&b->k, &w, b->den);
-	wzero(&w);
-	waddv(&w, ey);
-	split(&s, &w, b->den);
+	vsplit(&s, ey, b->den);
 	b->qy = s.q;
 	b->ky = b->den - s.r;
 }
@@ -589,12 +666,12 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 {
 	static Lin zero;
 	Lin z, cr, cg, cb, ca, u, v, d;
-	u32int zf[Chunk], col[Chunk], smp[Chunk];
+	u32int zf[Chunk], frag[Chunk];
 	uchar ok[Chunk];
 	uchar *dp, *zp;
-	u32int zv, zmask, s, c, f, fill;
+	u32int zv, zmask, s, c, f, fc, fill;
 	vlong uu, vv;
-	int i, n, op, zfunc, zwrite, z16, gouraud, tex, isp, exact, dfmt, npass;
+	int i, n, op, zfunc, zwrite, zw, z16, gouraud, tex, frags, isp, exact, dfmt, npass;
 
 	z = cr = cg = cb = ca = u = v = d = zero;
 	op = t->op;
@@ -631,10 +708,14 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	}
 	c = t->c;
 	s = t->s;
+	/* the fragment without a texture: the colour is multiplied in later */
+	fc = gouraud ? s : mulrgba(s, c);
+	frags = tex || gouraud;
+	zw = zp != nil && zwrite;
 
 	/* a fill: the same fragment everywhere, no depth */
 	if(zp == nil && !tex && !gouraud && dp != nil){
-		f = mulrgba(s, c);
+		f = fc;
 		if(op == SoverD && f == 0)
 			return;
 		if(op == S || (op == SoverD && (f&0xFF) == 0xFF)){
@@ -673,25 +754,12 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 			}
 		}
 
-		/* the colours */
-		if(gouraud)
-			for(i=0; i<n; i++){
-				col[i] = (u32int)cr.q<<24 | (u32int)cg.q<<16 | (u32int)cb.q<<8 | (u32int)ca.q;
-				lstep(&cr);
-				lstep(&cg);
-				lstep(&cb);
-				lstep(&ca);
-			}
-		else
-			for(i=0; i<n; i++)
-				col[i] = c;
-
-		/* the samples, where the depth test passed */
+		/* the fragments: the samples where the test passed, times the colour */
 		if(!tex)
-			for(i=0; i<n; i++)
-				smp[i] = s;
+			;
 		else if(isp)
 			for(i=0; i<n; i++){
+				frag[i] = 0;
 				if(ok[i]){
 					uu = persp(u.q, d.q);
 					vv = persp(v.q, d.q);
@@ -701,7 +769,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 						if(((vv+Edge) & (Frac-1)) < 2*Edge)
 							vv = exactu(t, x+i, y, vv, 1);
 					}
-					smp[i] = sample(t, uu, vv);
+					frag[i] = sample(t, uu, vv);
 				}
 				lstep(&u);
 				lstep(&v);
@@ -709,23 +777,39 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 			}
 		else
 			for(i=0; i<n; i++){
+				frag[i] = 0;
 				if(ok[i])
-					smp[i] = sample(t, (vlong)u.q, (vlong)v.q);
+					frag[i] = sample(t, (vlong)u.q, (vlong)v.q);
 				lstep(&u);
 				lstep(&v);
 			}
+		if(gouraud)
+			for(i=0; i<n; i++){
+				f = (u32int)cr.q<<24 | (u32int)cg.q<<16 | (u32int)cb.q<<8 | (u32int)ca.q;
+				frag[i] = mulrgba(f, tex ? frag[i] : fc);
+				lstep(&cr);
+				lstep(&cg);
+				lstep(&cb);
+				lstep(&ca);
+			}
+		else if(tex && c != 0xFFFFFFFF)
+			for(i=0; i<n; i++)
+				frag[i] = mulrgba(frag[i], c);
 
-		/* the writes */
+		/* the writes, colour and depth, in one loop: spans are often short */
 		if(npass > 0)
 		for(i=0; i<n; i++){
 			if(!ok[i])
 				continue;
-			f = mulrgba(smp[i], col[i]);
-			/* discard (Q18) */
-			if(op == SoverD && f == 0)
+			f = frags ? frag[i] : fc;
+			/* discard (Q18): 0 under SoverD changes neither colour nor depth */
+			if(f == 0 && op == SoverD)
 				continue;
 			if(dp != nil){
-				if(op != S && !(op == SoverD && (f&0xFF) == 0xFF))
+				if(op == SoverD){
+					if((f&0xFF) != 0xFF)
+						f = over(f, fromfmt(dfmt, getle(dp+4*i)));
+				}else if(op != S)
 					f = composite(op, f, fromfmt(dfmt, getle(dp+4*i)));
 				putle(dp+4*i, tofmt(dfmt, f));
 			}else{
@@ -733,7 +817,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 					f = composite(op, f, getrgba(t->dst, Fgen, Pt(x+i, y)));
 				putrgba(t->dst, Pt(x+i, y), f);
 			}
-			if(zp != nil && zwrite){
+			if(zw){
 				if(z16){
 					zp[2*i] = zf[i];
 					zp[2*i+1] = zf[i]>>8;
@@ -786,6 +870,7 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 	Bound *bd;
 	Ratio *r;
 	vlong o, x0, x1, y0, y1, y, lo, hi, k, f[3];
+	uvlong m;
 	int i, front, cull;
 
 	o = edge(&v[0], &v[1], v[2].xy.x, v[2].xy.y);
@@ -821,8 +906,13 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 		t->e[i] = edge(a, b, 16*x0+8, 16*y0+8);
 		t->ex[i] = -16*((vlong)b->xy.y - a->xy.y);
 		t->ey[i] = 16*((vlong)b->xy.x - a->xy.x);
-		setbound(t, i, topleft(a, b));
 	}
+	m = 0;
+	for(i=0; i<3; i++)
+		m |= mag(t->e[i]) | mag(t->ex[i]) | mag(t->ey[i]);
+	t->ebits = nbits(m);
+	for(i=0; i<3; i++)
+		setbound(t, i, topleft(t->t[(i+1)%3], t->t[(i+2)%3]));
 
 	t->nact = 0;
 	if(t->zb != nil)
