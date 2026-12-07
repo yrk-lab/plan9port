@@ -8,8 +8,7 @@
 
 /*
  * Triangles into an image with an X pixmap: draw into the
- * in-memory bits, in bands of rows shared out among procs, then
- * put the area drawn back on the X server, as memimagedraw does.
+ * in-memory bits, in bands of rows shared out among procs.
  * Bands touch disjoint pixels of dst and the depth buffer, so the
  * result is that of one _memtridraw.
  */
@@ -85,6 +84,25 @@ helpers(void)
 		proccreate(helper, nil, 256*1024);
 }
 
+/*
+ * Whether the X server reads dst's pixmap: a window's screen image,
+ * copied to the window, or a GREY1 image, a stipple for xdraw. Other
+ * pixmaps are only ever written (the bits in memory are never behind
+ * the server's, see _xgetxdata), so the area drawn need not be put.
+ */
+static int
+onx(Memimage *dst)
+{
+	Xwin *w;
+
+	if(dst->chan == GREY1)
+		return 1;
+	for(w=_x.windows; w!=nil; w=w->next)
+		if(w->screenimage == dst)
+			return 1;
+	return 0;
+}
+
 void
 memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 {
@@ -115,6 +133,6 @@ memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 		for(i=0; i<k; i++)
 			recvul(donec);
 	}
-	if(rectclip(&clipr, par->dst->r))
+	if(onx(par->dst) && rectclip(&clipr, par->dst->r))
 		_xputxdata(par->dst, clipr);
 }
