@@ -80,6 +80,11 @@ struct Tri
 	int	sfmt;
 	int	sall;	/* src->clipr cuts no reachable texel */
 	int	smask;	/* src->r is replicated, a power of 2 wide and high */
+	int	sfast;	/* 32-bit texels in a rectangle k, addressed directly */
+	uchar	*sbase;	/* k.min's texel */
+	uvlong	sstride;	/* bytes per row */
+	uvlong	sw, sh;	/* Dx, Dy of k */
+	int	sx, sy;	/* sp - k.min */
 
 	Vertex	*t[3];	/* clockwise on screen (y down) */
 	vlong	e[3];	/* edge functions at (x0, y0), e[i] opposite t[i] */
@@ -93,6 +98,7 @@ struct Tri
 	int	persp;
 	int	one;	/* u, v constant: one sample */
 	int	flat;	/* c constant */
+	int	gray;	/* r = g = b at each vertex, a constant: only Rr is stepped */
 	u32int	c;
 	u32int	s;	/* the sample, when one */
 
@@ -310,6 +316,20 @@ texel(Tri *t, vlong x, vlong y)
 	Memimage *s;
 	Rectangle *r;
 
+	if(t->sfast){
+		/*
+		 * k is src->r, replicated and a power of 2 in size, or
+		 * src->r ∩ clipr of a src not replicated, 0 outside it
+		 */
+		x += t->sx;
+		y += t->sy;
+		if(t->smask){
+			x &= t->sw-1;
+			y &= t->sh-1;
+		}else if((uvlong)x >= t->sw || (uvlong)y >= t->sh)
+			return 0;
+		return fromfmt(t->sfmt, getle(t->sbase + y*t->sstride + 4*x));
+	}
 	s = t->src;
 	x += t->sp.x;
 	y += t->sp.y;
@@ -333,14 +353,27 @@ texel(Tri *t, vlong x, vlong y)
 	return getrgba(s, t->sfmt, Pt(x, y));
 }
 
+/* bytes 0 and 2 of s, 32 bits apart */
+static uvlong
+lanes(u32int s)
+{
+	return (s & 0xFF) | (uvlong)(s & 0xFF0000) << 16;
+}
+
+static u32int
+blend(uvlong gy, uvlong fy, uvlong a, uvlong b)
+{
+	return (gy*a + fy*b + (1ULL<<31)) >> 32;
+}
+
 /* sample at (u, v), 16.16 texels from sp (§5.3, §5.4) */
 static u32int
 sample(Tri *t, vlong u, vlong v)
 {
-	u32int s[4], r;
-	uvlong fx, fy, gx, gy, w[4], a;
+	u32int s0, s1, s2, s3;
+	uvlong fx, fy, gx, gy, a0, a1, b0, b1, x0, x1;
+	uchar *y0, *y1;
 	vlong i, j;
-	int k, n;
 
 	if(!(t->mode&Tsmooth))
 		return texel(t, u>>16, v>>16);
@@ -352,22 +385,36 @@ sample(Tri *t, vlong u, vlong v)
 	fy = v & (Frac-1);
 	gx = Frac - fx;
 	gy = Frac - fy;
-	s[0] = texel(t, i, j);
-	s[1] = texel(t, i+1, j);
-	s[2] = texel(t, i, j+1);
-	s[3] = texel(t, i+1, j+1);
-	w[0] = gx*gy;
-	w[1] = fx*gy;
-	w[2] = gx*fy;
-	w[3] = fx*fy;
-	r = 0;
-	for(k=24; k>=0; k-=8){
-		a = 1ULL<<31;
-		for(n=0; n<4; n++)
-			a += w[n] * (s[n]>>k & 0xFF);
-		r |= (u32int)(a>>32) << k;
+	if(t->smask){
+		/* the four texels of a replicated power-of-2 src, addressed once */
+		x0 = (i + t->sx) & (t->sw-1);
+		x1 = (x0 + 1) & (t->sw-1);
+		y0 = t->sbase + ((j + t->sy) & (t->sh-1))*t->sstride;
+		y1 = t->sbase + ((j + t->sy + 1) & (t->sh-1))*t->sstride;
+		s0 = fromfmt(t->sfmt, getle(y0 + 4*x0));
+		s1 = fromfmt(t->sfmt, getle(y0 + 4*x1));
+		s2 = fromfmt(t->sfmt, getle(y1 + 4*x0));
+		s3 = fromfmt(t->sfmt, getle(y1 + 4*x1));
+	}else{
+		s0 = texel(t, i, j);
+		s1 = texel(t, i+1, j);
+		s2 = texel(t, i, j+1);
+		s3 = texel(t, i+1, j+1);
 	}
-	return r;
+	/*
+	 * Each channel is ⌊(2^31 + Σ w·s)/2^32⌋, w = gx·gy, fx·gy, gx·fy,
+	 * fx·fy: done as gy·(gx·s0 + fx·s1) + fy·(gx·s2 + fx·s3), the
+	 * inner sums two channels at a time, 32 bits apart; each is below
+	 * 2^24, so they cannot carry into one another.
+	 */
+	a0 = gx*lanes(s0) + fx*lanes(s1);
+	b0 = gx*lanes(s2) + fx*lanes(s3);
+	a1 = gx*lanes(s0>>8) + fx*lanes(s1>>8);
+	b1 = gx*lanes(s2>>8) + fx*lanes(s3>>8);
+	return blend(gy, fy, a0>>32, b0>>32) << 16
+		| blend(gy, fy, a1>>32, b1>>32) << 24
+		| blend(gy, fy, a0 & 0xFFFFFFFF, b0 & 0xFFFFFFFF)
+		| blend(gy, fy, a1 & 0xFFFFFFFF, b1 & 0xFFFFFFFF) << 8;
 }
 
 static int
@@ -387,21 +434,30 @@ nbits(uvlong x)
 
 /*
  * u in 16.16 from n = ⌊Σλqu⌋ and d = ⌊2^31·Σλq⌋ ≥ 2^31 (m2.md §3):
- * d cut to its top 32 bits, one 64 by 32-bit division.
+ * d cut to its top 32 bits, d>>t, then one 64 by 32-bit division.
  */
 static vlong
-persp(vlong n, uvlong d)
+persp1(vlong n, uvlong d, int t)
 {
-	int t;
 	vlong num;
 
-	t = nbits(d) - 32;
-	d >>= t;
 	if(t <= 31)
 		num = (vlong)((uvlong)n << (31-t));
 	else
 		num = n >> (t-31);
 	return fdiv(num, d);
+}
+
+/* u and v from nu, nv and their d */
+static void
+persp2(vlong nu, vlong nv, uvlong d, vlong *u, vlong *v)
+{
+	int t;
+
+	t = nbits(d) - 32;
+	d >>= t;
+	*u = persp1(nu, d, t);
+	*v = persp1(nv, d, t);
 }
 
 /*
@@ -611,19 +667,32 @@ setbound(Tri *t, int i, int tl)
 	b->ky = b->den - s.r;
 }
 
-/* move the ratios along the row to x */
+/*
+ * Move the ratios along the row to x. A step adds qx + f/den,
+ * f = den-kx, so n steps right add n·qx + ⌊(r + n·f)/den⌋ to q:
+ * one division when n·f cannot overflow, else n steps.
+ */
 static void
 moveto(Tri *t, vlong x)
 {
 	Ratio *r;
-	vlong n;
+	uvlong f, a, n;
+	vlong i;
 	int k;
 
 	for(k=0; k<t->nact; k++){
 		r = &t->r[t->act[k]];
-		for(n=t->x; n<x; n++)
+		if(x > t->x && r->den < 1ULL<<32 && x - t->x < 1LL<<31){
+			n = x - t->x;
+			f = r->den - r->kx;
+			a = r->v.r + n*f;
+			r->v.q += n*r->qx + a/r->den;
+			r->v.r = a%r->den;
+			continue;
+		}
+		for(i=t->x; i<x; i++)
 			step(&r->v, r->qx, r->kx, r->den);
-		for(n=t->x; n>x; n--)
+		for(i=t->x; i>x; i--)
 			unstep(&r->v, r->qx, r->kx, r->den);
 	}
 	t->x = x;
@@ -669,8 +738,7 @@ piece(Tri *t, u32int *frag, uchar *ok, uvlong *nu, uvlong *nv, uvlong *dd, int a
 
 	if(l > 1 && (bent(ua, ub, dd[a], dd[a+l]) || bent(va, vb, dd[a], dd[a+l]))){
 		m = a + l/2;
-		um = persp(nu[m], dd[m]);
-		vm = persp(nv[m], dd[m]);
+		persp2(nu[m], nv[m], dd[m], &um, &vm);
 		piece(t, frag, ok, nu, nv, dd, a, l/2, ua, va, um, vm);
 		piece(t, frag, ok, nu, nv, dd, m, l/2, um, vm, ub, vb);
 		return;
@@ -691,13 +759,11 @@ pieces(Tri *t, u32int *frag, uchar *ok, uvlong *nu, uvlong *nv, uvlong *dd, int 
 	vlong ua, va, ub, vb;
 	int a, l;
 
-	ua = persp(nu[0], dd[0]);
-	va = persp(nv[0], dd[0]);
+	persp2(nu[0], nv[0], dd[0], &ua, &va);
 	for(a=0; a<n-1; a+=l){
 		for(l=16; a+l > n-1; l >>= 1)
 			;
-		ub = persp(nu[a+l], dd[a+l]);
-		vb = persp(nv[a+l], dd[a+l]);
+		persp2(nu[a+l], nv[a+l], dd[a+l], &ub, &vb);
 		piece(t, frag, ok, nu, nv, dd, a, l, ua, va, ub, vb);
 		ua = ub;
 		va = vb;
@@ -772,9 +838,11 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	gouraud = !t->flat;
 	if(gouraud){
 		lin(&cr, &t->r[Rr]);
-		lin(&cg, &t->r[Rg]);
-		lin(&cb, &t->r[Rb]);
-		lin(&ca, &t->r[Ra]);
+		if(!t->gray){
+			lin(&cg, &t->r[Rg]);
+			lin(&cb, &t->r[Rb]);
+			lin(&ca, &t->r[Ra]);
+		}
 	}
 	tex = !t->one;
 	isp = tex && t->persp;
@@ -851,8 +919,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i]){
-					uu = persp(u.q, d.q);
-					vv = persp(v.q, d.q);
+					persp2(u.q, v.q, d.q, &uu, &vv);
 					if(exact && !(t->mode&Tsmooth)){
 						if(((uu+Edge) & (Frac-1)) < 2*Edge)
 							uu = exactu(t, x+i, y, uu, 0);
@@ -873,7 +940,13 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 				lstep(&u);
 				lstep(&v);
 			}
-		if(gouraud)
+		if(gouraud && t->gray)
+			for(i=0; i<n; i++){
+				f = (u32int)cr.q * 0x01010100 | (c & 0xFF);
+				frag[i] = mulrgba(f, tex ? frag[i] : fc);
+				lstep(&cr);
+			}
+		else if(gouraud)
 			for(i=0; i<n; i++){
 				f = (u32int)cr.q<<24 | (u32int)cg.q<<16 | (u32int)cb.q<<8 | (u32int)ca.q;
 				frag[i] = mulrgba(f, tex ? frag[i] : fc);
@@ -952,6 +1025,16 @@ max3(vlong a, vlong b, vlong c)
 	return c > a ? c : a;
 }
 
+/*
+ * r = g = b: with a the same at all three vertices, the colour is
+ * stepped as one channel; a ratio of equal values is that value.
+ */
+static int
+gray(u32int c)
+{
+	return (c>>24) == (c>>16 & 0xFF) && (c>>24) == (c>>8 & 0xFF);
+}
+
 /* one triangle, clipped to clipr (§5) */
 static void
 tri1(Tri *t, Vertex *v, Rectangle clipr)
@@ -1009,7 +1092,11 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 		setround(t, Rz, t->t[0]->z, t->t[1]->z, t->t[2]->z);
 	t->flat = v[0].c == v[1].c && v[1].c == v[2].c;
 	t->c = v[0].c;
-	if(!t->flat)
+	t->gray = !t->flat && gray(v[0].c) && gray(v[1].c) && gray(v[2].c)
+		&& (v[0].c & 0xFF) == (v[1].c & 0xFF) && (v[1].c & 0xFF) == (v[2].c & 0xFF);
+	if(t->gray)
+		setround(t, Rr, t->t[0]->c>>24, t->t[1]->c>>24, t->t[2]->c>>24);
+	else if(!t->flat)
 		for(i=0; i<4; i++)
 			setround(t, Rr+i, t->t[0]->c>>(24-8*i) & 0xFF,
 				t->t[1]->c>>(24-8*i) & 0xFF, t->t[2]->c>>(24-8*i) & 0xFF);
@@ -1128,7 +1215,7 @@ _memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 {
 	Tri t;
 	Memimage *s;
-	Rectangle reach;
+	Rectangle reach, k;
 	int i;
 
 	if(par->src->flags&Fbuf || par->dst->flags&Fbuf)
@@ -1149,6 +1236,18 @@ _memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 	reach = Rect(t.sp.x-(1<<15)-1, t.sp.y-(1<<15)-1, t.sp.x+(1<<15)+1, t.sp.y+(1<<15)+1);
 	t.sall = rectinrect(reach, s->clipr);
 	t.smask = t.sall && (s->flags&Frepl) && t.sfmt != Fgen && pow2(Dx(s->r)) && pow2(Dy(s->r));
+	t.sfast = t.sfmt != Fgen && (t.smask || !(s->flags&Frepl));
+	if(t.sfast){
+		k = s->r;
+		if(!t.smask && !rectclip(&k, s->clipr))
+			k = Rect(s->r.min.x, s->r.min.y, s->r.min.x, s->r.min.y);
+		t.sbase = byteaddr(s, k.min);
+		t.sstride = s->width*sizeof(u32int);
+		t.sw = Dx(k);
+		t.sh = Dy(k);
+		t.sx = t.sp.x - k.min.x;
+		t.sy = t.sp.y - k.min.y;
+	}
 	for(i=0; i+3<=par->n; i+=3)
 		tri1(&t, &par->v[i], clipr);
 }
