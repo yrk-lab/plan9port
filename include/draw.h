@@ -472,6 +472,8 @@ extern void	poly(Image*, Point*, int, int, int, int, Image*, Point);
 extern void	polyop(Image*, Point*, int, int, int, int, Image*, Point, Drawop);
 extern void	fillpoly(Image*, Point*, int, int, Image*, Point);
 extern void	fillpolyop(Image*, Point*, int, int, Image*, Point, Drawop);
+extern int	triangles(Image*, Image*, Image*, Point, Vertex*, int, ulong);
+extern int	trianglesop(Image*, Image*, Image*, Point, Vertex*, int, ulong, Drawop);
 extern Point	string(Image*, Point, Image*, Point, Font*, char*);
 extern Point	stringop(Image*, Point, Image*, Point, Font*, char*, Drawop);
 extern Point	stringn(Image*, Point, Image*, Point, Font*, char*, int);

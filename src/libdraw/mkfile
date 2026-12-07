@@ -40,6 +40,7 @@ OFILES=\
 	mouse.$O\
 	openfont.$O\
 	poly.$O\
+	triangles.$O\
 	readimage.$O\
 	readsubfont.$O\
 	rectclip.$O\
