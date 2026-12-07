@@ -587,6 +587,7 @@ lstep(Lin *l)
 static void
 span(Tri *t, vlong y, vlong x, vlong xe)
 {
+	static Lin zero;
 	Lin z, cr, cg, cb, ca, u, v, d;
 	u32int zf[Chunk], col[Chunk], smp[Chunk];
 	uchar ok[Chunk];
@@ -595,6 +596,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	vlong uu, vv;
 	int i, n, op, zfunc, zwrite, z16, gouraud, tex, isp, exact, dfmt, npass;
 
+	z = cr = cg = cb = ca = u = v = d = zero;
 	op = t->op;
 	dfmt = t->dfmt;
 	dp = nil;
