@@ -25,13 +25,17 @@ OFILES=\
 	read.$O\
 	string.$O\
 	subfont.$O\
+	tri.$O\
+	tri-stub.$O\
 	unload.$O\
 	unload-stub.$O\
+	wide.$O\
 	write.$O\
 
 HFILES=\
 	$PLAN9/include/draw.h\
 	$PLAN9/include/memdraw.h\
+	tri.h\
 
 <$PLAN9/src/mksyslib
 

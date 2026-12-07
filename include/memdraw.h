@@ -13,6 +13,7 @@ typedef struct	Memsubfont Memsubfont;
 typedef struct	Memlayer Memlayer;
 typedef struct	Memcmap Memcmap;
 typedef struct	Memdrawparam	Memdrawparam;
+typedef struct	Memtriparam	Memtriparam;
 
 /*
  * Memdata is allocated from main pool, but .data from the image pool.
@@ -158,6 +159,26 @@ extern void	_memfillpolysc(Memimage*, Point*, int, int,
 extern void	memimagedraw(Memimage*, Rectangle, Memimage*, Point,
 			Memimage*, Point, int);
 extern int	hwdraw(Memdrawparam*);
+
+/*
+ * Triangles ('T')
+ */
+struct Memtriparam
+{
+	Memimage	*dst;
+	Memimage	*zbuf;
+	Memimage	*src;
+	Point	sp;
+	Vertex	*v;
+	int	n;
+	u32int	mode;
+	int	op;
+	Rectangle	r;	/* the area being drawn */
+};
+
+extern void	memtriangles(Memimage*, Memimage*, Memimage*, Point, Vertex*, int, u32int, int);
+extern int	memtriarea(Memimage*, Vertex*, int, Rectangle*);
+extern int	hwtriangles(Memtriparam*);
 extern void	memimageline(Memimage*, Point, Point, int, int, int,
 			Memimage*, Point, int);
 extern void	_memimageline(Memimage*, Point, Point, int, int, int,
@@ -218,6 +239,8 @@ extern Memdrawparam*	_memimagedrawsetup(Memimage*,
 				Rectangle, Memimage*, Point, Memimage*,
 				Point, int);
 extern void		_memimagedraw(Memdrawparam*);
+extern void		_memtriangles(Memtriparam*);
+extern void		_memtri(Memtriparam*, Rectangle, Point);
 
 #if defined(__cplusplus)
 }

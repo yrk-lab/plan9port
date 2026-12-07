@@ -22,6 +22,7 @@ typedef struct	Rectangle Rectangle;
 typedef struct	RGB RGB;
 typedef struct	Screen Screen;
 typedef struct	Subfont Subfont;
+typedef struct	Vertex Vertex;
 
 struct Mux;
 
@@ -173,6 +174,37 @@ struct Rectangle
 {
 	Point	min;
 	Point	max;
+};
+
+/*
+ * A vertex of 'T' (triangles), already in screen space.
+ */
+struct Vertex
+{
+	Point	xy;	/* 28.4 */
+	u32int	z;	/* 0.32, 0 nearest */
+	u32int	q;	/* 0.32, 1/w scaled by the client, > 0 */
+	Point	uv;	/* 16.16 texels from sp */
+	u32int	c;	/* RGBA32, premultiplied */
+};
+
+/* triangles mode */
+enum
+{
+	Zless	= 1<<0,	/* the depth test passes if any relation set here holds */
+	Zequal	= 1<<1,
+	Zgreater	= 1<<2,
+	Zalways	= Zless|Zequal|Zgreater,
+	Zfuncmask	= Zalways,
+	Zwrite	= 1<<3,
+	Noback	= 1<<4,
+	Nofront	= 2<<4,
+	Cullmask	= 3<<4,
+	Tcw	= 1<<6,	/* front faces are clockwise on screen */
+	Tsmooth	= 1<<7,	/* bilinear sampling */
+	Tmodemask	= 0xFF,
+
+	Zbuf	= Zless|Zwrite,
 };
 
 typedef void	(*Reffn)(Image*, Rectangle, void*);
