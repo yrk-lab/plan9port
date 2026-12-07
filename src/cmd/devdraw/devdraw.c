@@ -631,6 +631,58 @@ drawcoord(uchar *p, uchar *maxp, int oldx, int *newx)
 	return p;
 }
 
+/*
+ * The vertices of 'T': each field a delta from the same field of
+ * the previous vertex, 1 to 4 bytes with 7 to 28 bits, big-endian,
+ * or 0xF0 and 4 bytes of an absolute value. Checks them, and
+ * returns an error or nil, with *up past the last.
+ */
+static char*
+drawvertices(uchar **up, uchar *e, Vertex *v, int nv)
+{
+	uchar *p;
+	u32int f[7], x;
+	int b, i, j, k;
+
+	memset(f, 0, sizeof f);
+	p = *up;
+	for(i=0; i<nv; i++){
+		for(j=0; j<7; j++){
+			if(p >= e)
+				return "short draw message";
+			b = *p++;
+			for(k=0; k<4 && b&(0x80>>k); k++)
+				;
+			if(k == 4 && b != 0xF0)
+				return "bad vertex";
+			if(e-p < k)
+				return "short draw message";
+			x = b & (0x7F>>k);
+			for(b=0; b<k; b++)
+				x = x<<8 | *p++;
+			if(k < 4){
+				b = 7*(k+1);
+				if(x & 1<<(b-1))
+					x |= ~0U<<b;
+				x += f[j];
+			}
+			f[j] = x;
+		}
+		v[i].xy.x = f[0];
+		v[i].xy.y = f[1];
+		v[i].z = f[2];
+		v[i].q = f[3];
+		v[i].uv.x = f[4];
+		v[i].uv.y = f[5];
+		v[i].c = f[6];
+		/* x and y in [-2^30, 2^30) */
+		if(f[0]+(1<<30) >= 1U<<31 || f[1]+(1<<30) >= 1U<<31 || f[3] == 0)
+			return "bad vertex";
+	}
+	*up = p;
+	return nil;
+}
+
 int
 draw_dataread(Client *cl, void *a, int n)
 {
@@ -662,19 +714,20 @@ draw_datawrite(Client *client, void *v, int n)
 	int c, ci, doflush, dstid, e0, e1, esize, j, m;
 	int ni, nw, oesize, oldn, op, ox, oy, repl, scrnid, y;
 	uchar *a, refresh, *u;
-	u32int chan, value;
+	u32int chan, mode, value;
 	CScreen *cs;
 	DImage *di, *ddst, *dsrc, *font, *ll;
 	DName *dn;
 	DScreen *dscrn;
 	FChar *fc;
 	Fmt fmt;
-	Memimage *dst, *i, *l, **lp, *mask, *src;
+	Memimage *dst, *i, *l, **lp, *mask, *src, *zb;
 	Memscreen *scrn;
 	Point p, *pp, q, sp;
 	Rectangle clipr, r;
 	Refreshfn reffn;
 	Refx *refx;
+	Vertex *vp;
 
 	qlock(&drawlk);
 	rpc_gfxdrawlock();
@@ -1277,6 +1330,58 @@ draw_datawrite(Client *client, void *v, int n)
 			m = u-a;
 			continue;
 
+		/* triangles: 'T' dstid[4] zid[4] srcid[4] sp[2*4] mode[4] n[2] n*vertex */
+		case 'T':
+			m = 1+4+4+4+2*4+4+2;
+			if(n < m)
+				goto Eshortdraw;
+			dstid = BGLONG(a+1);
+			dst = drawimage(client, a+1);
+			zb = nil;
+			if(BGLONG(a+5) != 0 && (zb = drawimage(client, a+5)) == nil)
+				goto Enodrawimage;
+			src = drawimage(client, a+9);
+			if(!dst || !src)
+				goto Enodrawimage;
+			drawpoint(&sp, a+13);
+			mode = BGLONG(a+21);
+			ni = BGSHORT(a+25);
+			if(ni%3 != 0){
+				err = "bad vertex count";
+				goto error;
+			}
+			if((mode&~Tmodemask) != 0 || (mode&Cullmask) == Cullmask){
+				err = "bad triangle mode";
+				goto error;
+			}
+			if(isbuf(dst) || isbuf(src))
+				goto Emisbuf;
+			if(zb != nil && (!isbuf(zb) || zb->chan != Z16 && zb->chan != Z24X8 && zb->chan != ZAUTO))
+				goto Ebaddepth;
+			/* decode and check it all before drawing */
+			vp = mallocz((ni ? ni : 1)*sizeof(Vertex), 1);
+			if(vp == nil)
+				goto Enomem;
+			u = a+m;
+			err = drawvertices(&u, a+n, vp, ni);
+			if(err != nil){
+				free(vp);
+				goto error;
+			}
+			m = u-a;
+			op = drawclientop(client);
+			if(memtriarea(dst, vp, ni, &r)){
+				/* the depth buffer is anchored at dst->r.min */
+				if(zb != nil && !rectinrect(rectaddpt(r, subpt(zb->r.min, dst->r.min)), zb->r)){
+					free(vp);
+					goto Ebaddepth;
+				}
+				memltriangles(dst, zb, src, sp, vp, ni, mode, op);
+				dstflush(client, dstid, dst, r);
+			}
+			free(vp);
+			continue;
+
 		/* read: 'r' id[4] R[4*4] */
 		case 'r':
 			m = 1+4+4*4;
@@ -1487,6 +1592,9 @@ Enodrawscreen:
 	goto error;
 Emisbuf:
 	err = "misused buffer";
+	goto error;
+Ebaddepth:
+	err = "bad depth image";
 	goto error;
 Eshortdraw:
 	err = "short draw message";
