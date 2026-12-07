@@ -52,6 +52,7 @@ void			memlexpose(Memimage*, Rectangle);
 void			_memlsetclear(Memscreen*);
 int			memlorigin(Memimage*, Point, Point);
 void			memlnorefresh(Memimage*, Rectangle, void*);
+void			memltriangles(Memimage*, Memimage*, Memimage*, Point, Vertex*, int, u32int, int);
 
 
 #if defined(__cplusplus)

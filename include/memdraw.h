@@ -178,6 +178,7 @@ struct Memtriparam
 
 extern void	memtriangles(Memimage*, Memimage*, Memimage*, Point, Vertex*, int, u32int, int);
 extern int	memtriarea(Memimage*, Vertex*, int, Rectangle*);
+extern void	memtridraw(Memtriparam*, Rectangle, Point);
 extern int	hwtriangles(Memtriparam*);
 extern void	memimageline(Memimage*, Point, Point, int, int, int,
 			Memimage*, Point, int);
@@ -239,8 +240,7 @@ extern Memdrawparam*	_memimagedrawsetup(Memimage*,
 				Rectangle, Memimage*, Point, Memimage*,
 				Point, int);
 extern void		_memimagedraw(Memdrawparam*);
-extern void		_memtriangles(Memtriparam*);
-extern void		_memtri(Memtriparam*, Rectangle, Point);
+extern void		_memtridraw(Memtriparam*, Rectangle, Point);
 
 #if defined(__cplusplus)
 }

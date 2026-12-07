@@ -939,11 +939,12 @@ pow2(int n)
 
 /*
  * Draw par's triangles into par->dst, clipped to clipr; the depth
- * of dst pixel p is at p+zoff in par->zbuf. libmemlayer calls this
- * with the screen or the backing store as dst.
+ * of dst pixel p is at p+zoff in par->zbuf. memltriangles calls
+ * this, through memtridraw, with the screen or a layer's backing
+ * store as dst.
  */
 void
-_memtri(Memtriparam *par, Rectangle clipr, Point zoff)
+_memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 {
 	Tri t;
 	Memimage *s;
@@ -972,13 +973,30 @@ _memtri(Memtriparam *par, Rectangle clipr, Point zoff)
 		tri1(&t, &par->v[i], clipr);
 }
 
+/*
+ * Triangles ('T') into dst, an image, not a layer (memltriangles).
+ * The depth of dst pixel p is at p - dst->r.min + zbuf->r.min (§2.2).
+ */
 void
-_memtriangles(Memtriparam *par)
+memtriangles(Memimage *dst, Memimage *zbuf, Memimage *src, Point sp, Vertex *v, int n, u32int mode, int op)
 {
+	Memtriparam par;
 	Point zoff;
 
+	par.dst = dst;
+	par.zbuf = zbuf;
+	par.src = src;
+	par.sp = sp;
+	par.v = v;
+	par.n = n;
+	par.mode = mode;
+	par.op = op;
+	if(memtriarea(dst, v, n, &par.r) == 0)
+		return;
+	if(hwtriangles(&par))
+		return;
 	zoff = ZP;
-	if(par->zbuf != nil)
-		zoff = subpt(par->zbuf->r.min, par->dst->r.min);
-	_memtri(par, par->r, zoff);
+	if(zbuf != nil)
+		zoff = subpt(zbuf->r.min, dst->r.min);
+	memtridraw(&par, par.r, zoff);
 }
