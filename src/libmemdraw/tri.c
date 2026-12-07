@@ -1035,6 +1035,29 @@ gray(u32int c)
 	return (c>>24) == (c>>16 & 0xFF) && (c>>24) == (c>>8 & 0xFF);
 }
 
+/*
+ * Whether the affine u, v of a triangle are within ¼ texel of the
+ * perspective ones, as m2.md §5.5 allows. At λ inside, they differ
+ * by Σλ·(u_i - c)·(q_i/Σλq - 1) for any c: at most Δu/2 · Δq/min q.
+ * Small triangles, the most of a mesh, usually are.
+ */
+static uvlong
+spread(vlong a, vlong b, vlong c)
+{
+	return max3(a, b, c) - min3(a, b, c);
+}
+
+static int
+nearaffine(Vertex *v)
+{
+	uvlong lim;
+
+	/* Δu·Δq ≤ min q·Frac/2, divided so that it cannot overflow; Δq > 0 */
+	lim = (uvlong)min3(v[0].q, v[1].q, v[2].q) * (Frac/2) / spread(v[0].q, v[1].q, v[2].q);
+	return spread(v[0].uv.x, v[1].uv.x, v[2].uv.x) <= lim
+		&& spread(v[0].uv.y, v[1].uv.y, v[2].uv.y) <= lim;
+}
+
 /* one triangle, clipped to clipr (§5) */
 static void
 tri1(Tri *t, Vertex *v, Rectangle clipr)
@@ -1103,6 +1126,8 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 	t->one = v[0].uv.x == v[1].uv.x && v[1].uv.x == v[2].uv.x
 		&& v[0].uv.y == v[1].uv.y && v[1].uv.y == v[2].uv.y;
 	t->persp = !(v[0].q == v[1].q && v[1].q == v[2].q);
+	if(t->persp && !memtriexact && nearaffine(v))
+		t->persp = 0;
 	if(t->one)
 		t->s = sample(t, v[0].uv.x, v[0].uv.y);
 	else if(!t->persp){
