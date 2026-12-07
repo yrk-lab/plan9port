@@ -9,11 +9,13 @@
  * Each interpolated value is a ratio P/den, P linear in the pixel.
  * It is stepped from pixel to pixel as an exact floor quotient and
  * remainder (draw3d doc/m2.md), so coverage, z, c and affine u, v
- * are those of the exact definition, bit for bit.
+ * are those of the exact definition, bit for bit. So are the ends of
+ * each span, stepped from row to row the same way.
  */
 
 typedef struct Val Val;
 typedef struct Ratio Ratio;
+typedef struct Bound Bound;
 typedef struct Tri Tri;
 
 struct Val
@@ -24,11 +26,21 @@ struct Val
 
 struct Ratio
 {
-	Val	v;	/* at the pixel */
-	Val	row;	/* at the start of the row */
+	Val	v;	/* at (t->x, y) */
 	uvlong	qx, kx;	/* one pixel right adds qx + (den-kx)/den */
 	uvlong	qy, ky;	/* one row down */
 	uvlong	den;
+};
+
+/* where one edge lets a span start or end, from row to row */
+struct Bound
+{
+	int	kind;
+	Val	k;	/* in pixels from x0 */
+	uvlong	qy, ky;
+	uvlong	den;
+	vlong	e;	/* Bnone, Ball: the edge function */
+	vlong	ey;
 };
 
 enum
@@ -40,8 +52,18 @@ enum
 	Rd,	/* perspective: ⌊2^31·Σλq⌋; Ru, Rv are then ⌊Σλqu⌋ */
 	Nratio,
 
+	Bstart	= 0,	/* the span starts at x0+k */
+	Bend,	/* the span ends after x0+k */
+	Bflat,	/* a horizontal edge: all or nothing */
+
 	Frac	= 1<<16,
+	Chunk	= 64,	/* pixels a span loop does at a time */
 	Edge	= 8,	/* perspective u within this of a texel edge is checked */
+
+	Fgen	= 0,	/* pixel formats with fast paths */
+	Frgba,
+	Fxrgb,
+	Fargb,
 };
 
 struct Tri
@@ -53,13 +75,18 @@ struct Tri
 	Point	zoff;	/* the depth of dst pixel p is at p+zoff */
 	u32int	mode;
 	int	op;
+	int	dfmt;
+	int	sfmt;
+	int	sall;	/* src->clipr cuts no reachable texel */
+	int	smask;	/* src->r is replicated, a power of 2 wide and high */
 
 	Vertex	*t[3];	/* clockwise on screen (y down) */
-	vlong	e[3];	/* edge functions, e[i] opposite t[i] */
+	vlong	e[3];	/* edge functions at (x0, y0), e[i] opposite t[i] */
 	vlong	ex[3];	/* their steps */
 	vlong	ey[3];
-	int	tl[3];	/* top or left edge */
 	uvlong	area;	/* twice the area, 28.4² */
+	vlong	x0, y0;
+	vlong	x;	/* where the ratios are, on the row */
 
 	int	persp;
 	int	one;	/* u, v constant: one sample */
@@ -67,6 +94,7 @@ struct Tri
 	u32int	c;
 	u32int	s;	/* the sample, when one */
 
+	Bound	b[3];
 	Ratio	r[Nratio];
 	int	act[Nratio];	/* the ratios in use */
 	int	nact;
@@ -135,7 +163,7 @@ composite(int op, u32int s, u32int d)
 	case SoutD:	fs = 255-da; fd = 0; break;
 	case SxorD:	fs = 255-da; fd = 255-sa; break;
 	case DinS:	fs = 0; fd = sa; break;
-	case D:	fs = 0; fd = 255; break;
+	case D:	return d;
 	case DatopS:	fs = 255-da; fd = sa; break;
 	case DoverS:	fs = 255-da; fd = 255; break;
 	case SinD:	fs = da; fd = 0; break;
@@ -172,23 +200,52 @@ putle(uchar *p, u32int v)
 	p[3] = v>>24;
 }
 
-/* the pixel at p as premultiplied 0xRRGGBBAA; alpha 255 without an alpha channel */
-static u32int
-getrgba(Memimage *i, Point p)
+static int
+pixfmt(Memimage *i)
 {
-	u32int v;
-
 	switch(i->chan){
 	case RGBA32:
-		return getle(byteaddr(i, p));
-	case ARGB32:
-		v = getle(byteaddr(i, p));
-		return v<<8 | v>>24;
+		return Frgba;
 	case XRGB32:
-		return getle(byteaddr(i, p))<<8 | 0xFF;
-	default:
-		return _imgtorgba(i, _pixelbits(i, p));
+		return Fxrgb;
+	case ARGB32:
+		return Fargb;
 	}
+	return Fgen;
+}
+
+/* a pixel of a fast format as premultiplied 0xRRGGBBAA, and back */
+static u32int
+fromfmt(int f, u32int v)
+{
+	switch(f){
+	case Fxrgb:
+		return v<<8 | 0xFF;
+	case Fargb:
+		return v<<8 | v>>24;
+	}
+	return v;
+}
+
+static u32int
+tofmt(int f, u32int v)
+{
+	switch(f){
+	case Fxrgb:
+		return v>>8;
+	case Fargb:
+		return v>>8 | v<<24;
+	}
+	return v;
+}
+
+/* the pixel at p as premultiplied 0xRRGGBBAA; alpha 255 without an alpha channel */
+static u32int
+getrgba(Memimage *i, int f, Point p)
+{
+	if(f != Fgen)
+		return fromfmt(f, getle(byteaddr(i, p)));
+	return _imgtorgba(i, _pixelbits(i, p));
 }
 
 static void
@@ -199,17 +256,6 @@ putrgba(Memimage *i, Point p, u32int v)
 	u32int m;
 
 	a = byteaddr(i, p);
-	switch(i->chan){
-	case RGBA32:
-		putle(a, v);
-		return;
-	case ARGB32:
-		putle(a, v>>8 | v<<24);
-		return;
-	case XRGB32:
-		putle(a, v>>8);
-		return;
-	}
 	v = _rgbatoimg(i, v);
 	switch(d = i->depth){
 	case 1:
@@ -252,16 +298,24 @@ texel(Tri *t, vlong x, vlong y)
 	s = t->src;
 	x += t->sp.x;
 	y += t->sp.y;
-	r = &s->clipr;
-	if(x < r->min.x || x >= r->max.x || y < r->min.y || y >= r->max.y)
-		return 0;
 	r = &s->r;
+	if(t->smask){
+		x = r->min.x + ((x - r->min.x) & (Dx(*r)-1));
+		y = r->min.y + ((y - r->min.y) & (Dy(*r)-1));
+		return fromfmt(t->sfmt, getle(byteaddr(s, Pt(x, y))));
+	}
+	if(!t->sall){
+		r = &s->clipr;
+		if(x < r->min.x || x >= r->max.x || y < r->min.y || y >= r->max.y)
+			return 0;
+		r = &s->r;
+	}
 	if(s->flags&Frepl){
 		x = r->min.x + wrap(x - r->min.x, Dx(*r));
 		y = r->min.y + wrap(y - r->min.y, Dy(*r));
 	}else if(x < r->min.x || x >= r->max.x || y < r->min.y || y >= r->max.y)
 		return 0;
-	return getrgba(s, Pt(x, y));
+	return getrgba(s, t->sfmt, Pt(x, y));
 }
 
 /* sample at (u, v), 16.16 texels from sp (§5.3, §5.4) */
@@ -336,15 +390,14 @@ persp(vlong n, uvlong d)
 }
 
 /*
- * Near a texel edge, the exact ⌊u⌋ of Σe·q·u / (2^16·Σe·q), from
- * the edge functions e at the pixel, for exact nearest sampling.
- * u is within Edge of the exact value.
+ * Near a texel edge, the exact ⌊u⌋ of Σe·q·u / (2^16·Σe·q) at pixel
+ * (x, y), for exact nearest sampling. u is within Edge of the exact value.
  */
 static vlong
-exactu(Tri *t, vlong *e, vlong u, int k)
+exactu(Tri *t, vlong x, vlong y, vlong u, int k)
 {
 	Wide w;
-	vlong f, fl;
+	vlong e, f, fl;
 	int i;
 
 	fl = u>>16 << 16;
@@ -352,9 +405,10 @@ exactu(Tri *t, vlong *e, vlong u, int k)
 		fl += Frac;	/* the edge it is near */
 	wzero(&w);
 	for(i=0; i<3; i++){
+		e = t->e[i] + (x - t->x0)*t->ex[i] + (y - t->y0)*t->ey[i];
 		f = k ? t->t[i]->uv.y : t->t[i]->uv.x;
-		wmuladd(&w, e[i], (vlong)t->t[i]->q * f);
-		wmuladd(&w, e[i], -(vlong)t->t[i]->q * fl);
+		wmuladd(&w, e, (vlong)t->t[i]->q * f);
+		wmuladd(&w, e, -(vlong)t->t[i]->q * fl);
 	}
 	/* the sign of Σe·q·(u - fl) is that of u - fl, since Σe·q > 0 */
 	if(w.l[Nwide-1]>>31)
@@ -365,22 +419,39 @@ exactu(Tri *t, vlong *e, vlong u, int k)
 static void
 step(Val *v, uvlong q, uvlong k, uvlong den)
 {
-	if(v->r >= k){
-		v->r -= k;
-		v->q += q+1;
+	uvlong b;
+
+	/* without a branch: carries look random to a predictor (m2.md §2) */
+	b = v->r < k;
+	v->r = v->r - k + (den & -b);
+	v->q += q + 1 - b;
+}
+
+static void
+unstep(Val *v, uvlong q, uvlong k, uvlong den)
+{
+	if(v->r >= den-k){
+		v->r -= den-k;
+		v->q -= q;
 	}else{
-		v->r += den-k;
-		v->q += q;
+		v->r += k;
+		v->q -= q+1;
 	}
 }
 
-/* (Σ e·f + add)/den at the first pixel, and its steps */
+static void
+split(Val *v, Wide *w, uvlong den)
+{
+	wdiv(w, den, &v->q, &v->r);
+}
+
+/* (Σ e·f + add)/den at (x0, y0), and its steps */
 static void
 setratio(Tri *t, int n, vlong *f, vlong add, uvlong den)
 {
 	Ratio *p;
 	Wide w;
-	uvlong r;
+	Val s;
 	int i;
 
 	p = &t->r[n];
@@ -389,18 +460,19 @@ setratio(Tri *t, int n, vlong *f, vlong add, uvlong den)
 	for(i=0; i<3; i++)
 		wmuladd(&w, t->e[i], f[i]);
 	waddv(&w, add);
-	wdiv(&w, den, &p->v.q, &p->v.r);
-	p->row = p->v;
+	split(&p->v, &w, den);
 	wzero(&w);
 	for(i=0; i<3; i++)
 		wmuladd(&w, t->ex[i], f[i]);
-	wdiv(&w, den, &p->qx, &r);
-	p->kx = den - r;
+	split(&s, &w, den);
+	p->qx = s.q;
+	p->kx = den - s.r;
 	wzero(&w);
 	for(i=0; i<3; i++)
 		wmuladd(&w, t->ey[i], f[i]);
-	wdiv(&w, den, &p->qy, &r);
-	p->ky = den - r;
+	split(&s, &w, den);
+	p->qy = s.q;
+	p->ky = den - s.r;
 	t->act[t->nact++] = n;
 }
 
@@ -414,6 +486,264 @@ setround(Tri *t, int n, u32int f0, u32int f1, u32int f2)
 	f[1] = 2*(vlong)f1;
 	f[2] = 2*(vlong)f2;
 	setratio(t, n, f, t->area, 2*t->area);
+}
+
+/*
+ * Where edge i lets spans start or end. The centre at x0+k is inside
+ * when e + k·ex - bias ≥ 0, bias 0 on a top or left edge (§5.1), else 1.
+ */
+static void
+setbound(Tri *t, int i, int tl)
+{
+	Bound *b;
+	Wide w;
+	Val s;
+	vlong bias, ex, ey;
+
+	b = &t->b[i];
+	bias = !tl;
+	ex = t->ex[i];
+	ey = t->ey[i];
+	wzero(&w);
+	if(ex == 0){
+		b->kind = Bflat;
+		b->e = t->e[i] - bias;
+		b->ey = ey;
+		return;
+	}
+	if(ex > 0){
+		/* k ≥ ⌈(bias - e)/ex⌉ = ⌊(bias - e + ex - 1)/ex⌋ */
+		b->kind = Bstart;
+		b->den = ex;
+		waddv(&w, bias + ex - 1);
+		wmuladd(&w, t->e[i], -1);
+		ey = -ey;
+	}else{
+		/* k ≤ ⌊(e - bias)/-ex⌋ */
+		b->kind = Bend;
+		b->den = -ex;
+		waddv(&w, -bias);
+		wmuladd(&w, t->e[i], 1);
+	}
+	split(&b->k, &w, b->den);
+	wzero(&w);
+	waddv(&w, ey);
+	split(&s, &w, b->den);
+	b->qy = s.q;
+	b->ky = b->den - s.r;
+}
+
+/* move the ratios along the row to x */
+static void
+moveto(Tri *t, vlong x)
+{
+	Ratio *r;
+	vlong n;
+	int k;
+
+	for(k=0; k<t->nact; k++){
+		r = &t->r[t->act[k]];
+		for(n=t->x; n<x; n++)
+			step(&r->v, r->qx, r->kx, r->den);
+		for(n=t->x; n>x; n--)
+			unstep(&r->v, r->qx, r->kx, r->den);
+	}
+	t->x = x;
+}
+
+/* a ratio being stepped along a span, in local variables */
+typedef struct Lin Lin;
+struct Lin
+{
+	uvlong	q, r;
+	uvlong	qx, kx, den;
+};
+
+static void
+lin(Lin *l, Ratio *r)
+{
+	l->q = r->v.q;
+	l->r = r->v.r;
+	l->qx = r->qx;
+	l->kx = r->kx;
+	l->den = r->den;
+}
+
+static void
+lstep(Lin *l)
+{
+	uvlong b;
+
+	b = l->r < l->kx;
+	l->r = l->r - l->kx + (l->den & -b);
+	l->q += l->qx + 1 - b;
+}
+
+/*
+ * The pixels [x, xe) of row y, all covered, in chunks: the depth
+ * test, the colours, the samples and the writes each in a loop of
+ * their own, so each loop is short and its state stays in registers.
+ */
+static void
+span(Tri *t, vlong y, vlong x, vlong xe)
+{
+	Lin z, cr, cg, cb, ca, u, v, d;
+	u32int zf[Chunk], col[Chunk], smp[Chunk];
+	uchar ok[Chunk];
+	uchar *dp, *zp;
+	u32int zv, zmask, s, c, f, fill;
+	vlong uu, vv;
+	int i, n, op, zfunc, zwrite, z16, gouraud, tex, isp, exact, dfmt, npass;
+
+	op = t->op;
+	dfmt = t->dfmt;
+	dp = nil;
+	if(dfmt != Fgen)
+		dp = byteaddr(t->dst, Pt(x, y));
+	zp = nil;
+	zmask = 0;
+	z16 = 0;
+	if(t->zb != nil){
+		zp = byteaddr(t->zb, Pt(x+t->zoff.x, y+t->zoff.y));
+		z16 = t->zb->depth == 16;
+		zmask = t->zb->chan == Z24X8 ? ~0xFF : ~0;
+		lin(&z, &t->r[Rz]);
+	}
+	zfunc = t->mode&Zfuncmask;
+	zwrite = t->mode&Zwrite;
+	gouraud = !t->flat;
+	if(gouraud){
+		lin(&cr, &t->r[Rr]);
+		lin(&cg, &t->r[Rg]);
+		lin(&cb, &t->r[Rb]);
+		lin(&ca, &t->r[Ra]);
+	}
+	tex = !t->one;
+	isp = tex && t->persp;
+	exact = isp && !(t->mode&Tsmooth);
+	if(tex){
+		lin(&u, &t->r[Ru]);
+		lin(&v, &t->r[Rv]);
+		if(isp)
+			lin(&d, &t->r[Rd]);
+	}
+	c = t->c;
+	s = t->s;
+
+	/* a fill: the same fragment everywhere, no depth */
+	if(zp == nil && !tex && !gouraud && dp != nil){
+		f = mulrgba(s, c);
+		if(op == SoverD && f == 0)
+			return;
+		if(op == S || (op == SoverD && (f&0xFF) == 0xFF)){
+			fill = tofmt(dfmt, f);
+			for(; x<xe; x++, dp+=4)
+				putle(dp, fill);
+			return;
+		}
+	}
+
+	for(; x<xe; x+=n){
+		n = xe-x < Chunk ? xe-x : Chunk;
+
+		/* the depth test */
+		npass = n;
+		if(zp == nil)
+			memset(ok, 1, n);
+		else if(z16){
+			npass = 0;
+			for(i=0; i<n; i++){
+				zf[i] = (u32int)z.q >> 16;
+				zv = zp[2*i] | zp[2*i+1]<<8;
+				/* zfunc is a set of relations: 1 <, 2 =, 4 > */
+				ok[i] = zfunc >> (zf[i] < zv ? 0 : zf[i] == zv ? 1 : 2) & 1;
+				npass += ok[i];
+				lstep(&z);
+			}
+		}else{
+			npass = 0;
+			for(i=0; i<n; i++){
+				zf[i] = (u32int)z.q & zmask;
+				zv = getle(zp+4*i) & zmask;
+				ok[i] = zfunc >> (zf[i] < zv ? 0 : zf[i] == zv ? 1 : 2) & 1;
+				npass += ok[i];
+				lstep(&z);
+			}
+		}
+
+		/* the colours */
+		if(gouraud)
+			for(i=0; i<n; i++){
+				col[i] = (u32int)cr.q<<24 | (u32int)cg.q<<16 | (u32int)cb.q<<8 | (u32int)ca.q;
+				lstep(&cr);
+				lstep(&cg);
+				lstep(&cb);
+				lstep(&ca);
+			}
+		else
+			for(i=0; i<n; i++)
+				col[i] = c;
+
+		/* the samples, where the depth test passed */
+		if(!tex)
+			for(i=0; i<n; i++)
+				smp[i] = s;
+		else if(isp)
+			for(i=0; i<n; i++){
+				if(ok[i]){
+					uu = persp(u.q, d.q);
+					vv = persp(v.q, d.q);
+					if(exact){
+						if(((uu+Edge) & (Frac-1)) < 2*Edge)
+							uu = exactu(t, x+i, y, uu, 0);
+						if(((vv+Edge) & (Frac-1)) < 2*Edge)
+							vv = exactu(t, x+i, y, vv, 1);
+					}
+					smp[i] = sample(t, uu, vv);
+				}
+				lstep(&u);
+				lstep(&v);
+				lstep(&d);
+			}
+		else
+			for(i=0; i<n; i++){
+				if(ok[i])
+					smp[i] = sample(t, (vlong)u.q, (vlong)v.q);
+				lstep(&u);
+				lstep(&v);
+			}
+
+		/* the writes */
+		if(npass > 0)
+		for(i=0; i<n; i++){
+			if(!ok[i])
+				continue;
+			f = mulrgba(smp[i], col[i]);
+			/* discard (Q18) */
+			if(op == SoverD && f == 0)
+				continue;
+			if(dp != nil){
+				if(op != S && !(op == SoverD && (f&0xFF) == 0xFF))
+					f = composite(op, f, fromfmt(dfmt, getle(dp+4*i)));
+				putle(dp+4*i, tofmt(dfmt, f));
+			}else{
+				if(op != S)
+					f = composite(op, f, getrgba(t->dst, Fgen, Pt(x+i, y)));
+				putrgba(t->dst, Pt(x+i, y), f);
+			}
+			if(zp != nil && zwrite){
+				if(z16){
+					zp[2*i] = zf[i];
+					zp[2*i+1] = zf[i]>>8;
+				}else
+					putle(zp+4*i, zf[i]);
+			}
+		}
+		if(dp != nil)
+			dp += 4*n;
+		if(zp != nil)
+			zp += (z16 ? 2 : 4)*n;
+	}
 }
 
 /* top or left edge of a clockwise (y down) triangle */
@@ -446,88 +776,15 @@ max3(vlong a, vlong b, vlong c)
 	return c > a ? c : a;
 }
 
-static int
-ztest(int f, u32int a, u32int b)	/* a: fragment, b: buffer */
-{
-	if(a < b)
-		return f & Zless;
-	if(a == b)
-		return f & Zequal;
-	return f & Zgreater;
-}
-
-/* one fragment at p, with z, colour c and the edge functions e */
-static void
-frag(Tri *t, Point p, u32int z, u32int c, vlong *e)
-{
-	uchar *zp;
-	u32int zf, s, f, d;
-	vlong u, v;
-	Ratio *r;
-
-	zp = nil;
-	zf = 0;
-	if(t->zb != nil){
-		zp = byteaddr(t->zb, addpt(p, t->zoff));
-		if(t->zb->depth == 16){
-			zf = z>>16;
-			d = zp[0] | zp[1]<<8;
-		}else{
-			zf = z;
-			d = getle(zp);
-			if(t->zb->chan == Z24X8){
-				zf &= ~0xFF;
-				d &= ~0xFF;
-			}
-		}
-		if(!ztest(t->mode&Zfuncmask, zf, d))
-			return;
-	}
-	if(t->one)
-		s = t->s;
-	else{
-		r = t->r;
-		if(t->persp){
-			u = persp(r[Ru].v.q, r[Rd].v.q);
-			v = persp(r[Rv].v.q, r[Rd].v.q);
-			if(!(t->mode&Tsmooth)){
-				if(((u+Edge) & (Frac-1)) < 2*Edge)
-					u = exactu(t, e, u, 0);
-				if(((v+Edge) & (Frac-1)) < 2*Edge)
-					v = exactu(t, e, v, 1);
-			}
-		}else{
-			u = (vlong)r[Ru].v.q;
-			v = (vlong)r[Rv].v.q;
-		}
-		s = sample(t, u, v);
-	}
-	f = mulrgba(s, c);
-	/* discard (Q18) */
-	if(t->op == SoverD && f == 0)
-		return;
-	if(t->op != S)
-		f = composite(t->op, f, getrgba(t->dst, p));
-	putrgba(t->dst, p, f);
-	if(zp != nil && (t->mode&Zwrite)){
-		if(t->zb->depth == 16){
-			zp[0] = zf;
-			zp[1] = zf>>8;
-		}else
-			putle(zp, zf);
-	}
-}
-
 /* one triangle, clipped to clipr (§5) */
 static void
 tri1(Tri *t, Vertex *v, Rectangle clipr)
 {
-	Ratio *r;
 	Vertex *a, *b;
-	vlong o, x0, x1, y0, y1, E[3], Erow[3], f[3];
-	vlong px, py;
-	u32int z, c;
-	int i, k, front, cull, in;
+	Bound *bd;
+	Ratio *r;
+	vlong o, x0, x1, y0, y1, y, lo, hi, k, f[3];
+	int i, front, cull;
 
 	o = edge(&v[0], &v[1], v[2].xy.x, v[2].xy.y);
 	if(o == 0)
@@ -553,13 +810,16 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 	t->t[1] = o > 0 ? &v[1] : &v[2];
 	t->t[2] = o > 0 ? &v[2] : &v[1];
 	t->area = o > 0 ? o : -o;
+	t->x0 = x0;
+	t->y0 = y0;
+	t->x = x0;
 	for(i=0; i<3; i++){
 		a = t->t[(i+1)%3];
 		b = t->t[(i+2)%3];
 		t->e[i] = edge(a, b, 16*x0+8, 16*y0+8);
 		t->ex[i] = -16*((vlong)b->xy.y - a->xy.y);
 		t->ey[i] = 16*((vlong)b->xy.x - a->xy.x);
-		t->tl[i] = topleft(a, b);
+		setbound(t, i, topleft(a, b));
 	}
 
 	t->nact = 0;
@@ -568,9 +828,9 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 	t->flat = v[0].c == v[1].c && v[1].c == v[2].c;
 	t->c = v[0].c;
 	if(!t->flat)
-		for(k=0; k<4; k++)
-			setround(t, Rr+k, t->t[0]->c>>(24-8*k) & 0xFF,
-				t->t[1]->c>>(24-8*k) & 0xFF, t->t[2]->c>>(24-8*k) & 0xFF);
+		for(i=0; i<4; i++)
+			setround(t, Rr+i, t->t[0]->c>>(24-8*i) & 0xFF,
+				t->t[1]->c>>(24-8*i) & 0xFF, t->t[2]->c>>(24-8*i) & 0xFF);
 	t->one = v[0].uv.x == v[1].uv.x && v[1].uv.x == v[2].uv.x
 		&& v[0].uv.y == v[1].uv.y && v[1].uv.y == v[2].uv.y;
 	t->persp = !(v[0].q == v[1].q && v[1].q == v[2].q);
@@ -596,40 +856,45 @@ tri1(Tri *t, Vertex *v, Rectangle clipr)
 		setratio(t, Rd, f, 0, t->area);
 	}
 
-	for(i=0; i<3; i++)
-		Erow[i] = t->e[i];
-	for(py=y0; py<y1; py++){
-		for(i=0; i<3; i++)
-			E[i] = Erow[i];
-		for(k=0; k<t->nact; k++){
-			r = &t->r[t->act[k]];
-			r->v = r->row;
-		}
-		for(px=x0; px<x1; px++){
-			in = 1;
-			for(i=0; i<3; i++)
-				if(E[i] < 0 || (E[i] == 0 && !t->tl[i]))
-					in = 0;
-			if(in){
-				z = t->r[Rz].v.q;
-				c = t->c;
-				if(!t->flat)
-					c = (u32int)t->r[Rr].v.q<<24 | (u32int)t->r[Rg].v.q<<16
-						| (u32int)t->r[Rb].v.q<<8 | (u32int)t->r[Ra].v.q;
-				frag(t, Pt(px, py), z, c, E);
-			}
-			for(i=0; i<3; i++)
-				E[i] += t->ex[i];
-			for(k=0; k<t->nact; k++){
-				r = &t->r[t->act[k]];
-				step(&r->v, r->qx, r->kx, r->den);
+	for(y=y0; y<y1; y++){
+		lo = x0;
+		hi = x1;
+		for(i=0; i<3; i++){
+			bd = &t->b[i];
+			k = bd->k.q;
+			switch(bd->kind){
+			case Bstart:
+				if(k >= x1-x0)
+					lo = x1;
+				else if(k > 0 && x0+k > lo)
+					lo = x0+k;
+				break;
+			case Bend:
+				if(k < 0)
+					hi = x0;
+				else if(k < hi-x0-1)
+					hi = x0+k+1;
+				break;
+			case Bflat:
+				if(bd->e < 0)
+					hi = x0;
+				break;
 			}
 		}
-		for(i=0; i<3; i++)
-			Erow[i] += t->ey[i];
-		for(k=0; k<t->nact; k++){
-			r = &t->r[t->act[k]];
-			step(&r->row, r->qy, r->ky, r->den);
+		if(lo < hi){
+			moveto(t, lo);
+			span(t, y, lo, hi);
+		}
+		for(i=0; i<3; i++){
+			bd = &t->b[i];
+			if(bd->kind == Bflat)
+				bd->e += bd->ey;
+			else
+				step(&bd->k, bd->qy, bd->ky, bd->den);
+		}
+		for(i=0; i<t->nact; i++){
+			r = &t->r[t->act[i]];
+			step(&r->v, r->qy, r->ky, r->den);
 		}
 	}
 }
@@ -664,6 +929,12 @@ memtriarea(Memimage *dst, Vertex *v, int n, Rectangle *rp)
 	return 1;
 }
 
+static int
+pow2(int n)
+{
+	return n > 0 && (n & (n-1)) == 0;
+}
+
 /*
  * Draw par's triangles into par->dst, clipped to clipr; the depth
  * of dst pixel p is at p+zoff in par->zbuf. libmemlayer calls this
@@ -673,6 +944,8 @@ void
 _memtri(Memtriparam *par, Rectangle clipr, Point zoff)
 {
 	Tri t;
+	Memimage *s;
+	Rectangle reach;
 	int i;
 
 	if(par->src->flags&Fbuf || par->dst->flags&Fbuf)
@@ -682,11 +955,17 @@ _memtri(Memtriparam *par, Rectangle clipr, Point zoff)
 	memset(&t, 0, sizeof t);
 	t.dst = par->dst;
 	t.zb = par->zbuf;
-	t.src = par->src;
+	t.src = s = par->src;
 	t.sp = par->sp;
 	t.zoff = zoff;
 	t.mode = par->mode;
 	t.op = par->op;
+	t.dfmt = pixfmt(t.dst);
+	t.sfmt = pixfmt(s);
+	/* every texel a 16.16 u, v can reach from sp */
+	reach = Rect(t.sp.x-(1<<15)-1, t.sp.y-(1<<15)-1, t.sp.x+(1<<15)+1, t.sp.y+(1<<15)+1);
+	t.sall = rectinrect(reach, s->clipr);
+	t.smask = t.sall && (s->flags&Frepl) && t.sfmt != Fgen && pow2(Dx(s->r)) && pow2(Dy(s->r));
 	for(i=0; i+3<=par->n; i+=3)
 		tri1(&t, &par->v[i], clipr);
 }
