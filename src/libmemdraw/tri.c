@@ -902,9 +902,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 		}
 
 		/* the fragments: the samples where the test passed, times the colour */
-		if(!tex)
-			;
-		else if(isp && !exact && n >= Short){
+		if(tex && isp && !exact && n >= Short){
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				nu[i] = u.q;
@@ -915,7 +913,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 				lstep(&d);
 			}
 			pieces(t, frag, ok, nu, nv, dd, n);
-		}else if(isp)
+		}else if(tex && isp)
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i]){
@@ -932,7 +930,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 				lstep(&v);
 				lstep(&d);
 			}
-		else
+		else if(tex)
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i])
