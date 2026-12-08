@@ -1408,6 +1408,10 @@ memtriangles(Memimage *dst, Memimage *zbuf, Memimage *src, Point sp, Vertex *v, 
 		return;
 	if(hwtriangles(&par))
 		return;
+	memsync(dst, par.r, Mwrite);
+	if(zbuf != nil)
+		memsync(zbuf, rectaddpt(par.r, subpt(zbuf->r.min, dst->r.min)), Mwrite);
+	memsync(src, src->r, Mread);
 	zoff = ZP;
 	if(zbuf != nil)
 		zoff = subpt(zbuf->r.min, dst->r.min);

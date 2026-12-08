@@ -82,6 +82,8 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 
 	if(nvert == 0)
 		return;
+	memsync(dst, dst->clipr, Mwrite);
+	memsync(src, src->r, Mread);
 
 	seg = malloc((nvert+2)*sizeof(Seg*));
 	if(seg == nil)

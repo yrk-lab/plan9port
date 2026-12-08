@@ -12,6 +12,7 @@ _cloadmemimage(Memimage *i, Rectangle r, uchar *data, int ndata)
 	if(!rectinrect(r, i->r))
 		return -1;
 	bpl = bytesperline(r, i->depth);
+	memsync(i, r, i->depth < 8 ? Mwrite : Mover);
 	u = data;
 	eu = data+ndata;
 	memset(mem, 0, sizeof mem);

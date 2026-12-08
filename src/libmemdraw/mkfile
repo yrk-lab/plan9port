@@ -16,6 +16,7 @@ OFILES=\
 	ellipse.$O\
 	fillpoly.$O\
 	hwdraw.$O\
+	hwbufcopy.$O\
 	hwtri.$O\
 	iprint.$O\
 	line.$O\
@@ -26,6 +27,7 @@ OFILES=\
 	read.$O\
 	string.$O\
 	subfont.$O\
+	sync.$O\
 	tri.$O\
 	tri-stub.$O\
 	unload.$O\

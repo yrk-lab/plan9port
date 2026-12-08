@@ -78,6 +78,12 @@ memltriangles(Memimage *dst, Memimage *zbuf, Memimage *src, Point sp, Vertex *v,
 	}
 	if(memtriarea(dst, v, n, &area) == 0)
 		return;
+	memsync(dst->layer->screen->image, dst->layer->screen->image->r, Mwrite);
+	if(dst->layer->save != nil)
+		memsync(dst->layer->save, dst->layer->save->r, Mwrite);
+	if(zbuf != nil)
+		memsync(zbuf, zbuf->r, Mwrite);
+	memsync(src, src->r, Mread);
 	d.dl = dst->layer;
 	d.par.dst = dst;
 	d.par.zbuf = zbuf;

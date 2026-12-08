@@ -327,6 +327,8 @@ _memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius,
 	Rectangle oclipr, r;
 	Point q, pts[10], *pp, d;
 
+	memsync(dst, clipr, Mwrite);
+	memsync(src, src->r, Mread);
 	if(radius < 0)
 		return;
 	if(rectclip(&clipr, dst->r) == 0)

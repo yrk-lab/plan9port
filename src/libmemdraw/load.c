@@ -14,6 +14,7 @@ _loadmemimage(Memimage *i, Rectangle r, uchar *data, int ndata)
 	l = bytesperline(r, i->depth);
 	if(ndata < l*Dy(r))
 		return -1;
+	memsync(i, r, i->depth < 8 ? Mwrite : Mover);
 	ndata = l*Dy(r);
 	q = byteaddr(i, r.min);
 	mx = 7/i->depth;

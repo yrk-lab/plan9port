@@ -14,6 +14,7 @@ _unloadmemimage(Memimage *i, Rectangle r, uchar *data, int ndata)
 	l = bytesperline(r, i->depth);
 	if(ndata < l*Dy(r))
 		return -1;
+	memsync(i, r, Mread);
 	ndata = l*Dy(r);
 	q = byteaddr(i, r.min);
 	for(y=r.min.y; y<r.max.y; y++){

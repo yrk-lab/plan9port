@@ -36,7 +36,9 @@ getmemdefont,
 memimagestring,
 iprint,
 hwdraw,
-hwtriangles \- drawing routines for memory-resident images
+hwtriangles,
+hwbufcopy,
+memsync \- drawing routines for memory-resident images
 .SH SYNOPSIS
 .nf
 .B #include <u.h>
@@ -163,6 +165,14 @@ Point	memimagestring(Memimage *dst, Point p, Memimage *color,
 .nf
 int	iprint(char *fmt, ...)
 int	hwdraw(Memdrawparam *param)
+.PP
+.ft L
+.nf
+int	hwtriangles(Memtriparam *param)
+int	hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
+void	memsync(Memimage *i, Rectangle r, int mode)
+void	(*memsynchook)(Memimage *i, Rectangle r, int mode)
+void	(*memfreehook)(Memdata *d)
 .ft R
 .SH DESCRIPTION
 The
@@ -434,7 +444,41 @@ given a
 .B Memtriparam
 whose
 .B r
-is the area being drawn.
+is the area being drawn,
+and
+.I hwbufcopy
+for
+.IR membufcopy .
+.PP
+A client that keeps the pixels of some images elsewhere,
+such as on a GPU,
+sets the
+.B hw
+field of their
+.B Memdata
+and the function
+.IR memsynchook .
+The library then calls
+.I memsync
+before it touches the pixels of rectangle
+.I r
+of image
+.IR i ,
+with
+.I mode
+.B Mread
+to read them,
+.B Mwrite
+to read and change them,
+or
+.B Mover
+to replace them all;
+.I memsynchook
+must bring the copy in memory up to date and note what will change.
+.I Memfreehook
+is called before the
+.B Memdata
+of such an image is freed.
 .I Memtriangles
 computes depth and color exactly; perspective texture coordinates
 are exact at most 16 pixels apart and within \(14 texel between.

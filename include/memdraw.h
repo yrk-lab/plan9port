@@ -30,6 +30,7 @@ struct Memdata
 	int	ref;	/* number of Memimages using this data */
 	void*	imref;
 	int	allocd;	/* is this malloc'd? */
+	void*	hw;	/* a back end's copy of the pixels (memsync) */
 };
 
 enum {
@@ -180,6 +181,24 @@ extern void	memtriangles(Memimage*, Memimage*, Memimage*, Point, Vertex*, int, u
 extern int	memtriarea(Memimage*, Vertex*, int, Rectangle*);
 extern void	memtridraw(Memtriparam*, Rectangle, Point);
 extern int	hwtriangles(Memtriparam*);
+
+/*
+ * Pixels a back end keeps elsewhere (a GPU): memdraw calls memsync
+ * before it reads (Mread), reads and writes (Mwrite) or overwrites
+ * (Mover) r of an image whose Memdata has hw set; memsynchook then
+ * brings the CPU's copy up to date. memfreehook drops the back end's
+ * copy when the Memdata is freed. hwbufcopy may do membufcopy.
+ */
+enum
+{
+	Mread,
+	Mwrite,
+	Mover,
+};
+extern void	memsync(Memimage*, Rectangle, int);
+extern void	(*memsynchook)(Memimage*, Rectangle, int);
+extern void	(*memfreehook)(Memdata*);
+extern int	hwbufcopy(Memimage*, Rectangle, Memimage*, Point);
 extern void	memimageline(Memimage*, Point, Point, int, int, int,
 			Memimage*, Point, int);
 extern void	_memimageline(Memimage*, Point, Point, int, int, int,

@@ -59,6 +59,10 @@ membufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 	if(!rectclip(&r, src->clipr))
 		return 0;
 	r = rectsubpt(r, d);
+	if(hwbufcopy(dst, r, src, sp))
+		return 0;
+	memsync(dst, r, Mover);
+	memsync(src, src->r, Mread);
 	b = dst->depth/8;
 	for(y=r.min.y; y<r.max.y; y++){
 		dp = byteaddr(dst, Pt(r.min.x, y));
