@@ -801,6 +801,70 @@ lstep(Lin *l)
 }
 
 /*
+ * A ratio whose values fit in 32 bits at covered pixels: z, c and
+ * affine u, v (m2.md §5). With den < 2^32 it is stepped in 32 bits,
+ * q modulo 2^32, so 32-bit targets need no runtime calls per pixel.
+ */
+typedef struct Run Run;
+struct Run
+{
+	int	big;	/* den ≥ 2^32: stepped in l */
+	Lin	l;
+	u32int	q, r, qx, kx, den;
+};
+
+static void
+run(Run *a, Ratio *r)
+{
+	a->big = r->den >= 1ULL<<32;
+	lin(&a->l, r);
+	a->q = r->v.q;
+	a->r = r->v.r;
+	a->qx = r->qx;
+	a->kx = r->kx;
+	a->den = r->den;
+}
+
+static void
+rstep(Run *a)
+{
+	u32int b;
+
+	b = a->r < a->kx;
+	a->r = a->r - a->kx + (a->den & -b);
+	a->q += a->qx + 1 - b;
+}
+
+/* the values at the next n pixels, into o */
+static void
+runs(Run *a, u32int *o, int n)
+{
+	u32int q, r, qx, kx, den, b;
+	int i;
+
+	if(a->big){
+		for(i=0; i<n; i++){
+			o[i] = a->l.q;
+			lstep(&a->l);
+		}
+		return;
+	}
+	q = a->q;
+	r = a->r;
+	qx = a->qx;
+	kx = a->kx;
+	den = a->den;
+	for(i=0; i<n; i++){
+		o[i] = q;
+		b = r < kx;
+		r = r - kx + (den & -b);
+		q += qx + 1 - b;
+	}
+	a->q = q;
+	a->r = r;
+}
+
+/*
  * The pixels [x, xe) of row y, all covered, in chunks: the depth
  * test, the colours, the samples and the writes each in a loop of
  * their own, so each loop is short and its state stays in registers.
@@ -809,8 +873,9 @@ static void
 span(Tri *t, vlong y, vlong x, vlong xe)
 {
 	static Lin zero;
-	Lin z, cr, cg, cb, ca, u, v, d;
-	u32int zf[Chunk], frag[Chunk];
+	Run z, cr, cg, cb, ca, u, v;
+	Lin pu, pv, d;
+	u32int zf[Chunk], frag[Chunk], ch[4][Chunk];
 	uvlong nu[Chunk], nv[Chunk], dd[Chunk];
 	uchar ok[Chunk];
 	uchar *dp, *zp;
@@ -818,7 +883,7 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	vlong uu, vv;
 	int i, n, op, zfunc, zwrite, zw, z16, gouraud, tex, frags, isp, exact, dfmt, npass;
 
-	z = cr = cg = cb = ca = u = v = d = zero;
+	pu = pv = d = zero;
 	op = t->op;
 	dfmt = t->dfmt;
 	dp = nil;
@@ -831,27 +896,29 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 		zp = byteaddr(t->zb, Pt(x+t->zoff.x, y+t->zoff.y));
 		z16 = t->zb->depth == 16;
 		zmask = t->zb->chan == Z24X8 ? ~0xFF : ~0;
-		lin(&z, &t->r[Rz]);
+		run(&z, &t->r[Rz]);
 	}
 	zfunc = t->mode&Zfuncmask;
 	zwrite = t->mode&Zwrite;
 	gouraud = !t->flat;
 	if(gouraud){
-		lin(&cr, &t->r[Rr]);
+		run(&cr, &t->r[Rr]);
 		if(!t->gray){
-			lin(&cg, &t->r[Rg]);
-			lin(&cb, &t->r[Rb]);
-			lin(&ca, &t->r[Ra]);
+			run(&cg, &t->r[Rg]);
+			run(&cb, &t->r[Rb]);
+			run(&ca, &t->r[Ra]);
 		}
 	}
 	tex = !t->one;
 	isp = tex && t->persp;
 	exact = isp && memtriexact;
-	if(tex){
-		lin(&u, &t->r[Ru]);
-		lin(&v, &t->r[Rv]);
-		if(isp)
-			lin(&d, &t->r[Rd]);
+	if(isp){
+		lin(&pu, &t->r[Ru]);
+		lin(&pv, &t->r[Rv]);
+		lin(&d, &t->r[Rd]);
+	}else if(tex){
+		run(&u, &t->r[Ru]);
+		run(&v, &t->r[Rv]);
 	}
 	c = t->c;
 	s = t->s;
@@ -881,43 +948,43 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 		if(zp == nil)
 			memset(ok, 1, n);
 		else if(z16){
+			runs(&z, zf, n);
 			npass = 0;
 			for(i=0; i<n; i++){
-				zf[i] = (u32int)z.q >> 16;
+				zf[i] >>= 16;
 				zv = zp[2*i] | zp[2*i+1]<<8;
 				/* zfunc is a set of relations: 1 <, 2 =, 4 > */
 				ok[i] = zfunc >> (zf[i] < zv ? 0 : zf[i] == zv ? 1 : 2) & 1;
 				npass += ok[i];
-				lstep(&z);
 			}
 		}else{
+			runs(&z, zf, n);
 			npass = 0;
 			for(i=0; i<n; i++){
-				zf[i] = (u32int)z.q & zmask;
+				zf[i] &= zmask;
 				zv = getle(zp+4*i) & zmask;
 				ok[i] = zfunc >> (zf[i] < zv ? 0 : zf[i] == zv ? 1 : 2) & 1;
 				npass += ok[i];
-				lstep(&z);
 			}
 		}
 
 		/* the fragments: the samples where the test passed, times the colour */
-		if(tex && isp && !exact && n >= Short){
+		if(isp && !exact && n >= Short){
 			for(i=0; i<n; i++){
 				frag[i] = 0;
-				nu[i] = u.q;
-				nv[i] = v.q;
+				nu[i] = pu.q;
+				nv[i] = pv.q;
 				dd[i] = d.q;
-				lstep(&u);
-				lstep(&v);
+				lstep(&pu);
+				lstep(&pv);
 				lstep(&d);
 			}
 			pieces(t, frag, ok, nu, nv, dd, n);
-		}else if(tex && isp)
+		}else if(isp)
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i]){
-					persp2(u.q, v.q, d.q, &uu, &vv);
+					persp2(pu.q, pv.q, d.q, &uu, &vv);
 					if(exact && !(t->mode&Tsmooth)){
 						if(((uu+Edge) & (Frac-1)) < 2*Edge)
 							uu = exactu(t, x+i, y, uu, 0);
@@ -926,34 +993,46 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 					}
 					frag[i] = sample(t, uu, vv);
 				}
-				lstep(&u);
-				lstep(&v);
+				lstep(&pu);
+				lstep(&pv);
 				lstep(&d);
 			}
-		else if(tex)
+		else if(tex){
+			/* u, v lie between the vertices' 16.16 ints */
+			runs(&u, ch[0], n);
+			runs(&v, ch[1], n);
 			for(i=0; i<n; i++){
 				frag[i] = 0;
 				if(ok[i])
-					frag[i] = sample(t, (vlong)u.q, (vlong)v.q);
-				lstep(&u);
-				lstep(&v);
+					frag[i] = sample(t, (int)ch[0][i], (int)ch[1][i]);
 			}
-		if(gouraud && t->gray)
+		}
+		if(gouraud && t->gray){
+			runs(&cr, ch[0], n);
 			for(i=0; i<n; i++){
-				f = (u32int)cr.q * 0x01010100 | (c & 0xFF);
+				f = ch[0][i] * 0x01010100 | (c & 0xFF);
 				frag[i] = mulrgba(f, tex ? frag[i] : fc);
-				lstep(&cr);
 			}
-		else if(gouraud)
+		}else if(gouraud && !cr.big){
+			/* den is the same, 2A, for all four */
 			for(i=0; i<n; i++){
-				f = (u32int)cr.q<<24 | (u32int)cg.q<<16 | (u32int)cb.q<<8 | (u32int)ca.q;
+				f = cr.q<<24 | cg.q<<16 | cb.q<<8 | ca.q;
 				frag[i] = mulrgba(f, tex ? frag[i] : fc);
-				lstep(&cr);
-				lstep(&cg);
-				lstep(&cb);
-				lstep(&ca);
+				rstep(&cr);
+				rstep(&cg);
+				rstep(&cb);
+				rstep(&ca);
 			}
-		else if(tex && c != 0xFFFFFFFF)
+		}else if(gouraud){
+			runs(&cr, ch[0], n);
+			runs(&cg, ch[1], n);
+			runs(&cb, ch[2], n);
+			runs(&ca, ch[3], n);
+			for(i=0; i<n; i++){
+				f = ch[0][i]<<24 | ch[1][i]<<16 | ch[2][i]<<8 | ch[3][i];
+				frag[i] = mulrgba(f, tex ? frag[i] : fc);
+			}
+		}else if(tex && c != 0xFFFFFFFF)
 			for(i=0; i<n; i++)
 				frag[i] = mulrgba(frag[i], c);
 
