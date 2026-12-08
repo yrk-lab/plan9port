@@ -128,18 +128,18 @@ static float	*zf;
 static int	nzf;
 
 static char vs[] =
-	"#version 330 core\n"
-	"layout(location=0) in vec4 pos;\n"
-	"layout(location=1) in vec4 col;\n"
-	"layout(location=2) in vec2 uv;\n"
-	"layout(location=3) in ivec2 base;\n"
+	"#version 140\n"	/* GL 3.1, as the Raspberry Pi 5's V3D has */
+	"in vec4 pos;\n"
+	"in vec4 col;\n"
+	"in vec2 uv;\n"
+	"in ivec2 base;\n"
 	"noperspective out vec4 vc;\n"
 	"smooth out vec2 vuv;\n"
 	"flat out ivec2 vbase;\n"
 	"void main(){ gl_Position = pos; vc = col; vuv = uv; vbase = base; }\n";
 
 static char fs[] =
-	"#version 330 core\n"
+	"#version 140\n"
 	"noperspective in vec4 vc;\n"
 	"smooth in vec2 vuv;\n"
 	"flat in ivec2 vbase;\n"
@@ -869,6 +869,8 @@ gldraw(Memtriparam *p)
 		return 0;
 	if((gd = gimg(dst, -1)) == nil)
 		return 0;
+	if(Dx(r) + 4 > vmax || Dy(r) + 4 > vmax)
+		return 0;	/* the area and a pixel round it in the viewport */
 	gz = nil;
 	if(zb != nil){
 		/* the depth of dst's texel (x, y) must be the depth texture's (x, y) */
@@ -1293,10 +1295,25 @@ software(char *r)
 		|| strstr(r, "swrast") != nil || strstr(r, "Software") != nil;
 }
 
+/* GL version maj.min is at least M.m, or has extension ext */
+static int
+hasgl(int maj, int min, int M, int m, char *ext)
+{
+	GLint i, n;
+
+	if(maj > M || (maj == M && min >= m))
+		return 1;
+	glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+	for(i=0; i<n; i++)
+		if(strcmp((char*)glGetStringi(GL_EXTENSIONS, i), ext) == 0)
+			return 1;
+	return 0;
+}
+
 int
 glinit(void)
 {
-	GLint maj, min, vp[2], i, n;
+	GLint maj, min, vp[2], i;
 	char err[128], *s;
 	int verbose, cc;
 
@@ -1321,17 +1338,17 @@ glinit(void)
 	}
 	glGetIntegerv(GL_MAJOR_VERSION, &maj);
 	glGetIntegerv(GL_MINOR_VERSION, &min);
-	cc = maj > 4 || (maj == 4 && min >= 5);
-	glGetIntegerv(GL_NUM_EXTENSIONS, &n);
-	for(i=0; i<n && !cc; i++)
-		if(strcmp((char*)glGetStringi(GL_EXTENSIONS, i), "GL_ARB_clip_control") == 0)
-			cc = 1;
-	if(!cc || glclipcontrol == nil){
+	/* GL 3.1 will do with what later versions made core */
+	cc = hasgl(maj, min, 4, 5, "GL_ARB_clip_control") && glclipcontrol != nil;
+	if(!cc || !hasgl(maj, min, 3, 2, "GL_ARB_depth_clamp") || !hasgl(maj, min, 3, 3, "GL_ARB_texture_swizzle")){
 		if(verbose)
-			fprint(2, "devdraw: gl: %s: no glClipControl\n", gltest.renderer);
+			fprint(2, "devdraw: gl: %s: no %s\n", gltest.renderer,
+				!cc ? "glClipControl" : "depth clamp or texture swizzle");
 		rel();
 		return 0;
 	}
+	if(hasgl(maj, min, 4, 4, "GL_ARB_clear_texture"))
+		cleartex = glproc("glClearTexSubImage");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxtex);
 	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, vp);
 	for(vmax=Vmax; vmax > vp[0] || vmax > vp[1]; vmax /= 2)
@@ -1340,6 +1357,11 @@ glinit(void)
 	prog = glCreateProgram();
 	glAttachShader(prog, shader(GL_VERTEX_SHADER, vs));
 	glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs));
+	glBindAttribLocation(prog, 0, "pos");
+	glBindAttribLocation(prog, 1, "col");
+	glBindAttribLocation(prog, 2, "uv");
+	glBindAttribLocation(prog, 3, "base");
+	glBindFragDataLocation(prog, 0, "o");
 	glLinkProgram(prog);
 	glGetProgramiv(prog, GL_LINK_STATUS, &i);
 	if(!i){
@@ -1373,7 +1395,6 @@ glinit(void)
 	glDisable(GL_DITHER);
 	glDisable(GL_CULL_FACE);
 
-	cleartex = glproc("glClearTexSubImage");
 	memsynchook = glsync;
 	memfreehook = glfree;
 	on = 1;

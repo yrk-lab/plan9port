@@ -10,9 +10,11 @@
 
 /*
  * The GL context of gl-tri.c on Linux: EGL with no surface (Mesa's
- * surfaceless platform, or the default display), GL 4.5 core, or
- * 3.3 core with ARB_clip_control. gl-tri.c draws into its own
- * framebuffer objects, so the context needs no window.
+ * surfaceless platform, or the default display), GL 4.5 core, 3.3
+ * core, or 3.1 (the Raspberry Pi 5's V3D); gl-tri.c checks the
+ * extensions it needs. It draws into its own framebuffer objects, so
+ * the context needs no window. $devdrawglctx, a version such as 3.1,
+ * asks for that one alone (for testing).
  */
 
 void	(*glclipcontrol)(GLenum, GLenum);
@@ -30,12 +32,16 @@ mkctx(int major, int minor)
 		EGL_NONE
 	};
 
+	if(major*10 + minor < 32)
+		a[4] = EGL_NONE;	/* profiles came with 3.2 */
 	return eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
 }
 
 int
 glctxinit(char *err, int nerr)
 {
+	char *s, *p;
+
 	/* Mesa warns about each device it cannot open; it then goes on */
 	if(getenv("EGL_LOG_LEVEL") == nil)
 		setenv("EGL_LOG_LEVEL", "fatal", 1);
@@ -51,11 +57,17 @@ glctxinit(char *err, int nerr)
 		snprint(err, nerr, "no OpenGL in EGL");
 		return 0;
 	}
-	ctx = mkctx(4, 5);
-	if(ctx == EGL_NO_CONTEXT)
-		ctx = mkctx(3, 3);
+	if((s = getenv("devdrawglctx")) != nil && (p = strchr(s, '.')) != nil)
+		ctx = mkctx(atoi(s), atoi(p+1));
+	else{
+		ctx = mkctx(4, 5);
+		if(ctx == EGL_NO_CONTEXT)
+			ctx = mkctx(3, 3);
+		if(ctx == EGL_NO_CONTEXT)
+			ctx = mkctx(3, 1);
+	}
 	if(ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)){
-		snprint(err, nerr, "no OpenGL 3.3 core context");
+		snprint(err, nerr, "no OpenGL 3.1 or later context");
 		return 0;
 	}
 	glclipcontrol = (void(*)(GLenum, GLenum))eglGetProcAddress("glClipControl");
