@@ -130,7 +130,7 @@ struct Prog
 static Prog	progs[2][2];	/* [replicated src][bilinear], sampling by hand */
 static Prog	progsampler;	/* sampling by the GPU's sampler */
 static int	nosampler;	/* the start-up test's reference */
-static int	samplersmooth = 1;	/* the sampler's bilinear is within 1 (start-up test) */
+static int	samplersmooth = 1;	/* bilinear through the sampler: its tier is not iron */
 static Gv	*gv;
 static int	ngv;
 static float	*zf;
@@ -1425,8 +1425,9 @@ selftest(void)
 
 	/*
 	 * Bilinear through the sampler against the shader's own, exact
-	 * (§5.4): a GPU whose filter weights are coarse (V3D's) misses
-	 * the colour tolerance, and then bilinear takes the shader.
+	 * (§5.4), for its colour tier (§5.5, Q50): gold within 1, silver
+	 * 2 (V3D), bronze 4. Only an iron sampler is passed over, for
+	 * the shader.
 	 */
 	freememimage(src);
 	src = allocmemimage(Rect(0, 0, 7, 5), RGBA32);
@@ -1468,8 +1469,12 @@ selftest(void)
 					gltest.bilinear = i;
 			}
 		}
-		samplersmooth = gltest.bilinear <= 1;
-	}
+		k = gltest.bilinear <= 1 ? 0 : gltest.bilinear <= 2 ? 1 : gltest.bilinear <= 4 ? 2 : 3;
+		gltest.ctier = tiername[k];
+		gltest.cbound = k == 0 ? 1 : k == 1 ? 2 : k == 2 ? 4 : 255;
+		samplersmooth = k < 3;
+		if(!samplersmooth)
+			gltest.cbound = 1;	/* the shader's, gold */	}
 	freememimage(src);
 	freememimage(g1);
 	freememimage(g2);
@@ -1593,8 +1598,9 @@ glinit(void)
 		for(i=0; i<Nz && gltest.tier[i] != nil; i++)
 			p = seprint(p, e, "; %s %s (worst %.2f of silver)", i == 0 ? "Z16" : i == 1 ? "Z24X8" : "ZAUTO",
 				gltest.tier[i], gltest.worst[i]);
-		p = seprint(p, e, "; bilinear by %s (sampler off by %d)",
-			samplersmooth ? "the sampler" : "the shader", gltest.bilinear);
+		if(gltest.ctier != nil)
+			p = seprint(p, e, "; bilinear by %s, sampler %s (worst %d)",
+				samplersmooth ? "the sampler" : "the shader", gltest.ctier, gltest.bilinear);
 		fprint(2, "%s\n", buf);
 	}
 	rel();

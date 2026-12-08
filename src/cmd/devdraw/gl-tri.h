@@ -26,6 +26,8 @@ struct Gltest
 	double	worst[3];	/* worst error / silver bound */
 	long	npix[3];
 	int	bilinear;	/* the sampler's bilinear against exact: worst channel */
+	char	*ctier;	/* its colour tier (Q50) */
+	int	cbound;	/* what bilinear colour is held to, as drawn */
 };
 extern Gltest	gltest;
 int	glinit(void);
