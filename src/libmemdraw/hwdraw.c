@@ -9,10 +9,3 @@ hwdraw(Memdrawparam *p)
 	USED(p);
 	return 0;	/* could not satisfy request */
 }
-
-int
-hwtriangles(Memtriparam *p)
-{
-	USED(p);
-	return 0;
-}

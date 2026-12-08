@@ -16,6 +16,7 @@ OFILES=\
 	ellipse.$O\
 	fillpoly.$O\
 	hwdraw.$O\
+	hwtri.$O\
 	iprint.$O\
 	line.$O\
 	load.$O\
