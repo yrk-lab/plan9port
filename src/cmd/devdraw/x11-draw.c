@@ -21,6 +21,15 @@ memimagedraw(Memimage *dst, Rectangle r, Memimage *src, Point sp,
 	if((par = _memimagedrawsetup(dst, r, src, sp, mask, mp, op)) == nil)
 		return;
 
+	/* done on the GPU (gl-tri.c): the pixmap gets it as 'T' does */
+	if(hwdraw(par)){
+		if(glwinheld != nil && glwinheld(par->dst))
+			return;	/* drawn in the pixmap */
+		if(!xdraw(par))
+			tridone(par->dst, par->r);
+		return;
+	}
+
 	/* only fetch dst data if we need it */
 	if((par->state&(Simplemask|Fullmask)) != (Simplemask|Fullmask))
 		_xgetxdata(par->dst, par->r);

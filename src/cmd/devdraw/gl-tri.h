@@ -14,6 +14,16 @@ void*	glproc(char*);	/* a GL function, or nil */
 
 /* window system */
 void	tridone(Memimage*, Rectangle);
+void*	glwindisplay(void);	/* a native display for the context, or nil */
+uintptr	glwinbuf(Memimage*);	/* the buffer the window system shows m from, or 0 */
+void	glwinsync(uintptr);	/* the window system's writes so far to the buffer are done */
+extern void	(*glwinfinish)(void);	/* set by gl-tri.c: GL's writes done, before the window system reads */
+extern int	(*glwinheld)(Memimage*);	/* set by gl-tri.c: GL draws m where the window system shows it */
+
+/* platform: a texture whose pixels are the window system's buffer */
+int	glcanbindwin(void);	/* glbindwin may work */
+int	glbindwin(uintptr buf, GLuint tex, void **h);
+void	glunbindwin(void *h);
 
 /* gl-tri.c, for tests */
 typedef struct Gltest Gltest;

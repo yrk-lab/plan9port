@@ -1050,6 +1050,8 @@ rpc_flush(Client *client, Rectangle r)
 		return;
 	}
 
+	if(glwinfinish != nil)
+		glwinfinish();	/* GL drew in screenpm */
 	XCopyArea(_x.display, w->screenpm, w->drawable, _x.gccopy, r.min.x, r.min.y,
 		Dx(r), Dy(r), r.min.x, r.min.y);
 	XFlush(_x.display);

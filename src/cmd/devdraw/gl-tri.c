@@ -21,7 +21,13 @@
  * (draw with a plain colour, hwdraw) and depth clears (hwbufcopy) are
  * done on the GPU, so a frame drawn offscreen crosses to the CPU once,
  * when it is copied to the window. An image the window system shows
- * (tridone) is read back after each 'T', as in step 1.
+ * is drawn where it shows it, if the platform can share that buffer
+ * with GL (glwinbuf, glbindwin: an X pixmap through DRI3): the CPU's
+ * writes reach it through the window system, which is waited for
+ * (glwinsync) before GL uses it, and GL's are finished before the
+ * window system reads it or writes it again (glwinfinish), so it is
+ * read back only when memdraw needs its pixels. Otherwise it is read
+ * back after each 'T' (tridone), as in step 1.
  *
  * The mapping is the hosted one of the spec (§7.1, Q39): the vertex
  * shader passes through clip-space positions (x·w, y·w, z·w, w), w =
@@ -81,6 +87,9 @@ struct Gimg
 	GLuint	tex, fbo;	/* fbo: tex alone, to clear and read back */
 	Rectangle	cpudirty, gpudirty;
 	float	*shadow;	/* ZAUTO: the depths the CPU and GPU agree on */
+	void	*win;	/* tex is the window system's buffer (glbindwin) */
+	uintptr	winbuf;
+	int	winsync;	/* the window system may have writes to it pending */
 	Gimg	*next;
 };
 
@@ -103,6 +112,8 @@ static int	sw, sh;	/* allocated size of stex */
 static int	maxtex, vmax;
 static Gimg	*gimgs;
 static int	ctxdepth;
+static int	glpending;
+static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */	/* GL drew in a window system's buffer, not yet finished */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
 
 /* the context current, nested: memsync may come while it is */
@@ -375,6 +386,18 @@ gimg(Memimage *m, int kind)
 	g->kind = kind;
 	switch(kind){
 	case -1:
+		if(!nowin && glwinbuf(m) != 0){
+			glGenTextures(1, &g->tex);
+			if(glbindwin(glwinbuf(m), g->tex, &g->win)){
+				g->winbuf = glwinbuf(m);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				break;
+			}
+			glDeleteTextures(1, &g->tex);
+			g->win = nil;
+		}
 		g->tex = newtex(GL_RGBA8, Dx(m->r), Dy(m->r), GL_RGBA, GL_UNSIGNED_BYTE);
 		break;
 	case 0:
@@ -407,11 +430,17 @@ gimg(Memimage *m, int kind)
 		fprint(2, "devdraw: gl: framebuffer of %R incomplete\n", m->r);
 		glDeleteFramebuffers(1, &g->fbo);
 		glDeleteTextures(1, &g->tex);
+		if(g->win != nil)
+			glunbindwin(g->win);
 		free(g->shadow);
 		free(g);
 		return nil;
 	}
 	g->cpudirty = g->r;	/* nothing loaded yet */
+	if(g->win != nil){
+		g->cpudirty = Rect(0, 0, 0, 0);	/* the window system has every pixel */
+		g->winsync = 1;
+	}
 	g->next = gimgs;
 	gimgs = g;
 	m->data->hw = g;
@@ -529,9 +558,35 @@ readback(Gimg *g, Rectangle r)
 static void
 gpuready(Gimg *g)
 {
+	if(g->winsync){
+		glwinsync(g->winbuf);
+		g->winsync = 0;
+	}
 	if(!rempty(g->cpudirty)){
 		load(g, g->cpudirty);
 		g->cpudirty = Rect(0, 0, 0, 0);
+	}
+}
+
+/* m's pixels are drawn where the window system shows them: what the GPU draws needs no put */
+static int
+winheld(Memimage *m)
+{
+	Gimg *g;
+
+	g = m->data->hw;
+	return g != nil && g->win != nil;
+}
+
+/* GL's writes to window system buffers done: they may be read or written there */
+static void
+winfinish(void)
+{
+	if(glpending){
+		acq();
+		glFinish();
+		rel();
+		glpending = 0;
 	}
 }
 
@@ -554,6 +609,11 @@ glsync(Memimage *m, Rectangle r, int mode)
 	g = m->data->hw;
 	if(!samelayout(g, m) || !rectclip(&r, g->r))
 		r = g->r;	/* another view of the pixels: all of them */
+	if(g->win != nil && mode != Mread){
+		/* the CPU's writes go to the window system's buffer too */
+		winfinish();
+		g->winsync = 1;
+	}
 	if(!rempty(g->gpudirty)){
 		if(mode != Mover || !rectinrect(g->gpudirty, r)){
 			acq();
@@ -562,7 +622,7 @@ glsync(Memimage *m, Rectangle r, int mode)
 		}
 		g->gpudirty = Rect(0, 0, 0, 0);
 	}
-	if(mode != Mread)
+	if(mode != Mread && g->win == nil)
 		g->cpudirty = runion(g->cpudirty, r);
 }
 
@@ -581,6 +641,10 @@ dropgimg(Gimg *g)
 	}
 	glDeleteFramebuffers(1, &g->fbo);
 	glDeleteTextures(1, &g->tex);
+	if(g->win != nil){
+		glFinish();
+		glunbindwin(g->win);
+	}
 	for(l=&gimgs; *l!=nil; l=&(*l)->next)
 		if(*l == g){
 			*l = g->next;
@@ -1102,9 +1166,64 @@ gldraw(Memtriparam *p)
 }
 
 /*
+ * A copy from one image on the GPU to another, as memdraw's S, or
+ * SoverD of an opaque src: a frame drawn offscreen copied to the
+ * window, without crossing to the CPU when the window's buffer is
+ * GL's too.
+ */
+static int
+hwcopy(Memdrawparam *par, Gimg *g)
+{
+	Memimage *dst, *src;
+	Gimg *gs;
+	Rectangle r, sr;
+	GLenum f = 0, t = 0;
+	int dalpha, salpha, m;
+
+	dst = par->dst;
+	src = par->src;
+	m = Simplemask|Fullmask;
+	if((par->state&(m|Replsrc)) != m || src->data == dst->data)
+		return 0;
+	if((gs = src->data->hw) == nil || gs->kind != -1 || !samelayout(gs, src))
+		return 0;
+	if(!pixfmt(dst->chan, &f, &t, &dalpha) || !pixfmt(src->chan, &f, &t, &salpha))
+		return 0;
+	if(!(par->op == S || (par->op == SoverD && !salpha)) || (dalpha && !salpha))
+		return 0;	/* a blend, or alpha the texture does not hold */
+	r = par->r;
+	sr = par->sr;
+	if(Dx(sr) != Dx(r) || Dy(sr) != Dy(r))
+		return 0;
+	acq();
+	gpuready(gs);
+	if(rectinrect(g->cpudirty, r))
+		g->cpudirty = Rect(0, 0, 0, 0);
+	else
+		gpuready(g);
+	r = rectsubpt(r, g->r.min);
+	sr = rectsubpt(sr, gs->r.min);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, gs->fbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->fbo);
+	glDisable(GL_SCISSOR_TEST);
+	glBlitFramebuffer(sr.min.x, sr.min.y, sr.max.x, sr.max.y,
+		r.min.x, r.min.y, r.max.x, r.max.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glEnable(GL_SCISSOR_TEST);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if(g->win != nil){
+		glFlush();
+		glpending = 1;
+	}
+	rel();
+	gpuwrote(g, par->r);
+	return 1;
+}
+
+/*
  * hwdraw: an opaque colour over an image on the GPU (memoptdraw's
  * memset of sdval) is a clear there, so the image need not come back
  * to the CPU. Fullsrc, so that x11's xdraw fills the X pixmap too.
+ * And copies between images on the GPU (hwcopy).
  */
 int
 hwdraw(Memdrawparam *par)
@@ -1117,8 +1236,21 @@ hwdraw(Memdrawparam *par)
 	int alpha, m;
 
 	dst = par->dst;
-	if(!on || cleartex == nil || (g = dst->data->hw) == nil || g->kind != -1 || !samelayout(g, dst))
+	if(!on)
 		return 0;
+	g = dst->data->hw;
+	if(g == nil && par->src->data->hw != nil && !nowin && glcanbindwin() && glwinbuf(dst) != 0){
+		/* a window's buffer, about to get a frame drawn on the GPU */
+		acq();
+		g = gimg(dst, -1);
+		rel();
+	}
+	if(g == nil || g->kind != -1 || !samelayout(g, dst))
+		return 0;
+	if(hwcopy(par, g))
+		return 1;
+	if(cleartex == nil || g->win != nil)
+		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	m = Simplesrc|Fullsrc|Simplemask|Fullmask;
 	if((par->state&m) != m || (par->op != S && par->op != SoverD))
 		return 0;
@@ -1582,6 +1714,10 @@ glinit(void)
 
 	memsynchook = glsync;
 	memfreehook = glfree;
+	glwinfinish = winfinish;
+	glwinheld = winheld;
+	if(s != nil && strstr(s, "nowin") != nil)
+		nowin = 1;
 	on = 1;
 	selftest();
 	if(gltest.coverage == 0)
@@ -1610,14 +1746,20 @@ glinit(void)
 int
 hwtriangles(Memtriparam *p)
 {
-	int done;
+	Gimg *g;
+	int done, win;
 
 	if(!glinit())
 		return 0;
 	acq();
 	done = on && gldraw(p);
+	win = done && (g = p->dst->data->hw) != nil && g->win != nil;
+	if(win){
+		glFlush();
+		glpending = 1;
+	}
 	rel();
-	if(done)
-		tridone(p->dst, p->r);
+	if(done && !win)
+		tridone(p->dst, p->r);	/* a window's buffer drawn in place has it already */
 	return done;
 }

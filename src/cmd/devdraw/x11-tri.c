@@ -97,8 +97,11 @@ onx(Memimage *dst)
 
 	if(dst->chan == GREY1)
 		return 1;
+	if(dst->X == nil)
+		return 0;
+	/* by pixmap: a resize replaces the screen image, not w->screenimage */
 	for(w=_x.windows; w!=nil; w=w->next)
-		if(w->screenimage == dst)
+		if(((Xmem*)dst->X)->pixmap == w->screenpm || ((Xmem*)dst->X)->pixmap == w->nextscreenpm)
 			return 1;
 	return 0;
 }
@@ -136,7 +139,50 @@ memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 	tridone(par->dst, clipr);
 }
 
-/* r of dst was drawn in memory, by memtridraw or hwtriangles */
+/*
+ * For gl-tri.c: a window's screen image is drawn by GL in its pixmap,
+ * shared through a second connection to the X server (glwindisplay),
+ * so that it need not be read back and put. The pixmap of a screen
+ * image has every pixel the CPU writes put to it (onx), so it is
+ * always as new as the bits in memory, or newer where GL drew.
+ */
+void	(*glwinfinish)(void);
+int	(*glwinheld)(Memimage*);
+
+void*
+glwindisplay(void)
+{
+	static XDisplay *d;
+
+	if(d == nil && _x.display != nil)
+		d = XOpenDisplay(DisplayString(_x.display));
+	return d;
+}
+
+uintptr
+glwinbuf(Memimage *m)
+{
+	if(m->X == nil || m->chan == GREY1 || !onx(m))
+		return 0;
+	return ((Xmem*)m->X)->pixmap;
+}
+
+/*
+ * The X server has done what was asked of pix, on the GPU too: XSync
+ * alone leaves glamor's drawing queued in the server's context, which
+ * then lands on top of GL's. Reading a pixel back waits for it.
+ */
+void
+glwinsync(uintptr pix)
+{
+	XImage *xi;
+
+	xi = XGetImage(_x.display, pix, 0, 0, 1, 1, AllPlanes, ZPixmap);
+	if(xi != nil)
+		XDestroyImage(xi);
+}
+
+/* r of dst was drawn in memory, by memtridraw, hwtriangles or hwdraw */
 void
 tridone(Memimage *dst, Rectangle r)
 {

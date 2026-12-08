@@ -93,6 +93,8 @@ struct Xwin
 };
 
 void xlock(void);
+extern void	(*glwinfinish)(void);	/* x11-tri.c, gl-tri.c */
+extern int	(*glwinheld)(Memimage*);
 void xunlock(void);
 extern Xprivate _x;
 
