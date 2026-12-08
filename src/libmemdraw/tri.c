@@ -17,6 +17,7 @@ typedef struct Val Val;
 typedef struct Ratio Ratio;
 typedef struct Bound Bound;
 typedef struct Tri Tri;
+typedef struct Spanbuf Spanbuf;
 
 struct Val
 {
@@ -106,6 +107,19 @@ struct Tri
 	Ratio	r[Nratio];
 	int	act[Nratio];	/* the ratios in use */
 	int	nact;
+	Spanbuf	*buf;
+};
+
+/* span's arrays, off the stack: a kernel stack is 4K on 386 */
+struct Spanbuf
+{
+	u32int	zf[Chunk];
+	u32int	frag[Chunk];
+	u32int	ch[4][Chunk];
+	uvlong	nu[Chunk];
+	uvlong	nv[Chunk];
+	uvlong	dd[Chunk];
+	uchar	ok[Chunk];
 };
 
 static vlong
@@ -476,7 +490,10 @@ exactu(Tri *t, vlong x, vlong y, vlong u, int k)
 		fl += Frac;	/* the edge it is near */
 	wzero(&w);
 	for(i=0; i<3; i++){
-		e = t->e[i] + (x - t->x0)*t->ex[i] + (y - t->y0)*t->ey[i];
+		/* in steps: 8c runs out of registers on the whole */
+		e = (x - t->x0)*t->ex[i];
+		e += (y - t->y0)*t->ey[i];
+		e += t->e[i];
 		f = k ? t->t[i]->uv.y : t->t[i]->uv.x;
 		wmuladd(&w, e, (vlong)t->t[i]->q * f);
 		wmuladd(&w, e, -(vlong)t->t[i]->q * fl);
@@ -875,15 +892,21 @@ span(Tri *t, vlong y, vlong x, vlong xe)
 	static Lin zero;
 	Run z, cr, cg, cb, ca, u, v;
 	Lin pu, pv, d;
-	u32int zf[Chunk], frag[Chunk], ch[4][Chunk];
-	uvlong nu[Chunk], nv[Chunk], dd[Chunk];
-	uchar ok[Chunk];
-	uchar *dp, *zp;
+	u32int *zf, *frag, (*ch)[Chunk];
+	uvlong *nu, *nv, *dd;
+	uchar *ok, *dp, *zp;
 	u32int zv, zmask, s, c, f, fc, fill;
 	vlong uu, vv;
 	int i, n, op, zfunc, zwrite, zw, z16, gouraud, tex, frags, isp, exact, dfmt, npass;
 
 	pu = pv = d = zero;
+	zf = t->buf->zf;
+	frag = t->buf->frag;
+	ch = t->buf->ch;
+	nu = t->buf->nu;
+	nv = t->buf->nv;
+	dd = t->buf->dd;
+	ok = t->buf->ok;
 	op = t->op;
 	dfmt = t->dfmt;
 	dp = nil;
@@ -1083,7 +1106,12 @@ topleft(Vertex *a, Vertex *b)
 static vlong
 edge(Vertex *a, Vertex *b, vlong px, vlong py)
 {
-	return ((vlong)b->xy.x - a->xy.x)*(py - a->xy.y) - ((vlong)b->xy.y - a->xy.y)*(px - a->xy.x);
+	vlong e;
+
+	/* in steps: 8c runs out of registers on the whole */
+	e = ((vlong)b->xy.x - a->xy.x)*(py - a->xy.y);
+	e -= ((vlong)b->xy.y - a->xy.y)*(px - a->xy.x);
+	return e;
 }
 
 static vlong
@@ -1325,6 +1353,9 @@ _memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 	if(par->zbuf != nil && !(par->zbuf->flags&Fbuf))
 		return;
 	memset(&t, 0, sizeof t);
+	t.buf = malloc(sizeof *t.buf);
+	if(t.buf == nil)
+		return;
 	t.dst = par->dst;
 	t.zb = par->zbuf;
 	t.src = s = par->src;
@@ -1352,6 +1383,7 @@ _memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 	}
 	for(i=0; i+3<=par->n; i+=3)
 		tri1(&t, &par->v[i], clipr);
+	free(t.buf);
 }
 
 /*
