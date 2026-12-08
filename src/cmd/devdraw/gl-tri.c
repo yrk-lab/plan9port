@@ -125,9 +125,12 @@ typedef struct Prog Prog;
 struct Prog
 {
 	GLuint	p;
-	GLint	sp, clip, sr, tr, zdisc, tex;
+	GLint	sp, clip, sr, tr, zdisc, tex, tsize;
 };
-static Prog	progs[2][2];	/* [replicated src][bilinear] */
+static Prog	progs[2][2];	/* [replicated src][bilinear], sampling by hand */
+static Prog	progsampler;	/* sampling by the GPU's sampler */
+static int	nosampler;	/* the start-up test's reference */
+static int	samplersmooth = 1;	/* the sampler's bilinear is within 1 (start-up test) */
 static Gv	*gv;
 static int	ngv;
 static float	*zf;
@@ -158,6 +161,7 @@ static char fs[] =
 	"uniform ivec4 sr;\n"	/* src->r */
 	"uniform ivec4 tr;\n"	/* the texels in tex */
 	"uniform int zdiscard;\n"
+	"uniform vec2 tsize;\n"	/* the sampler path's texture, texels */
 	"out vec4 o;\n"
 	/* a mod n, n > 0; in float where exact: V3D divides integers in software */
 	"int wrap(int a, int n){\n"
@@ -180,7 +184,9 @@ static char fs[] =
 	"}\n"
 	"void main(){\n"
 	"	vec4 s;\n"
-	"#if SMOOTH\n"
+	"#if SAMPLER\n"
+	"	s = round(texture(tex, (vec2(vbase) + vuv) / tsize) * 255.0);\n"
+	"#elif SMOOTH\n"
 	"	vec2 a = vuv - 0.5, f = floor(a), g = a - f;\n"
 	"	ivec2 p = vbase + ivec2(f) + sp, q = p + 1;\n"
 	"	ivec2 wp = wrap2(p), wq = wp + 1;\n"
@@ -270,12 +276,13 @@ shader(GLenum type, char *defs, char *s)
 }
 
 static int
-mkprog(Prog *g, int repl, int smooth)
+mkprog(Prog *g, int repl, int smooth, int sampler)
 {
-	char defs[64];
+	char defs[96];
 	GLint ok;
 
-	snprint(defs, sizeof defs, "#define REPL %d\n#define SMOOTH %d\n", repl, smooth);
+	snprint(defs, sizeof defs, "#define REPL %d\n#define SMOOTH %d\n#define SAMPLER %d\n",
+		repl, smooth, sampler);
 	g->p = glCreateProgram();
 	glAttachShader(g->p, shader(GL_VERTEX_SHADER, nil, vs));
 	glAttachShader(g->p, shader(GL_FRAGMENT_SHADER, defs, fs));
@@ -294,6 +301,7 @@ mkprog(Prog *g, int repl, int smooth)
 	g->tr = glGetUniformLocation(g->p, "tr");
 	g->zdisc = glGetUniformLocation(g->p, "zdiscard");
 	g->tex = glGetUniformLocation(g->p, "tex");
+	g->tsize = glGetUniformLocation(g->p, "tsize");
 	return 1;
 }
 
@@ -635,6 +643,10 @@ struct Map
 	vlong	ox, oy;	/* the texture's origin, 28.4 */
 	Rectangle	clip;	/* the area and a pixel round it, from the origin */
 	int	vx, vy, v;	/* viewport */
+	int	fast;	/* src through the sampler (§5.3): bases from src->r.min */
+	int	repl;	/* and wrapped into it */
+	int	bx, by;	/* sp - src->r.min */
+	int	tw, th;	/* Dx, Dy of src->r */
 };
 
 static void
@@ -715,6 +727,7 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 	Pt2 a[16], b[16];
 	u32int qmax;
 	int i, j, k, n, bu, bv, front, cull, inside;
+	vlong eu, ev;
 
 	o = ((vlong)v[1].xy.x - v[0].xy.x)*((vlong)v[2].xy.y - v[0].xy.y)
 		- ((vlong)v[1].xy.y - v[0].xy.y)*((vlong)v[2].xy.x - v[0].xy.x);
@@ -732,6 +745,17 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 		qmax = v[2].q;
 	bu = v[0].uv.x >> 16;
 	bv = v[0].uv.y >> 16;
+	eu = bu;
+	ev = bv;
+	if(m->fast){
+		/* the texel base in the texture, wrapped: float keeps its fraction */
+		eu += m->bx;
+		ev += m->by;
+		if(m->repl){
+			eu = (eu % m->tw + m->tw) % m->tw;
+			ev = (ev % m->th + m->th) % m->th;
+		}
+	}
 	cx = 16*(vlong)(m->vx + m->v/2);
 	cy = 16*(vlong)(m->vy + m->v/2);
 	lim = 16*(vlong)(m->v/2 - 1);
@@ -749,7 +773,7 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 	}
 	if(inside){
 		for(i=0; i<3; i++)
-			emit(m, &g[i], x[i], y[i], v[i].z, c[i], q[i], u[i], vv[i], bu, bv);
+			emit(m, &g[i], x[i], y[i], v[i].z, c[i], q[i], u[i], vv[i], eu, ev);
 		return 3;
 	}
 
@@ -787,7 +811,7 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 		}
 		for(k=0; k<4; k++)
 			dc[k] = lc[k];
-		emit(m, &g[3*n+j], a[j].x, a[j].y, lz, dc, lq, lu/lq, lv/lq, bu, bv);
+		emit(m, &g[3*n+j], a[j].x, a[j].y, lz, dc, lq, lu/lq, lv/lq, eu, ev);
 	}
 	/* a fan; the polygon's vertices were put after the 3(n-2) used */
 	k = 0;
@@ -843,6 +867,52 @@ static GLenum zfunc[8] = {
 	GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS,
 };
 
+/* the texels the call can sample, in src's coordinates, before wrapping */
+static Rectangle
+reach(Memtriparam *p)
+{
+	vlong u0, u1, v0, v1;
+	int i;
+
+	u0 = v0 = 1LL<<40;
+	u1 = v1 = -(1LL<<40);
+	for(i=0; i<p->n; i++){
+		if(p->v[i].uv.x < u0) u0 = p->v[i].uv.x;
+		if(p->v[i].uv.x > u1) u1 = p->v[i].uv.x;
+		if(p->v[i].uv.y < v0) v0 = p->v[i].uv.y;
+		if(p->v[i].uv.y > v1) v1 = p->v[i].uv.y;
+	}
+	return Rect(p->sp.x + (u0>>16) - 2, p->sp.y + (v0>>16) - 2,
+		p->sp.x + (u1>>16) + 3, p->sp.y + (v1>>16) + 3);
+}
+
+/*
+ * Whether src can go through the GPU's sampler (§5.3), the fast path:
+ * its own texture covers src->r, and clipr cuts nothing the sampler
+ * would not: replicated, a clipr holding every point the call reaches
+ * (REPEAT); else a clipr holding src->r, a transparent border beyond
+ * (CLAMP_TO_BORDER), and an alpha channel, since the swizzle that
+ * makes a missing alpha 1 would make the border opaque. Otherwise the
+ * shader samples by hand, exactly.
+ */
+static int
+fastsrc(Memtriparam *p)
+{
+	Memimage *s;
+	GLenum f, t;
+	Gimg *g;
+	int alpha;
+
+	s = p->src;
+	if(nosampler || ((p->mode&Tsmooth) && !samplersmooth))
+		return 0;
+	if(!pixfmt(s->chan, &f, &t, &alpha) || (g = gimg(s, -1)) == nil || !eqrect(g->r, s->r))
+		return 0;
+	if(s->flags&Frepl)
+		return rectinrect(reach(p), s->clipr);
+	return alpha && rectinrect(s->r, s->clipr);
+}
+
 /*
  * The texture to sample src from, bound: src's own if GL takes its
  * format, else the texels the call can read, converted by memdraw:
@@ -855,10 +925,8 @@ srcbind(Memtriparam *p, Rectangle *tr, int *alpha)
 {
 	Memimage *s, *tmp;
 	Rectangle r, sc;
-	vlong u0, u1, v0, v1;
 	GLenum f = 0, t = 0;
 	Gimg *g;
-	int i;
 
 	s = p->src;
 	if(pixfmt(s->chan, &f, &t, alpha) && (g = gimg(s, -1)) != nil){
@@ -870,16 +938,7 @@ srcbind(Memtriparam *p, Rectangle *tr, int *alpha)
 	if(s->flags&Frepl)
 		r = s->r;
 	else{
-		u0 = v0 = 1LL<<40;
-		u1 = v1 = -(1LL<<40);
-		for(i=0; i<p->n; i++){
-			if(p->v[i].uv.x < u0) u0 = p->v[i].uv.x;
-			if(p->v[i].uv.x > u1) u1 = p->v[i].uv.x;
-			if(p->v[i].uv.y < v0) v0 = p->v[i].uv.y;
-			if(p->v[i].uv.y > v1) v1 = p->v[i].uv.y;
-		}
-		r = Rect(p->sp.x + (u0>>16) - 2, p->sp.y + (v0>>16) - 2,
-			p->sp.x + (u1>>16) + 3, p->sp.y + (v1>>16) + 3);
+		r = reach(p);
 		if(!rectclip(&r, s->r) || !rectclip(&r, s->clipr))
 			r = Rect(0, 0, 0, 0);
 	}
@@ -924,6 +983,7 @@ gldraw(Memtriparam *p)
 	Gimg *gd, *gz;
 	GLuint fb;
 	Prog *pg;
+	static float zero4[4];
 	Map m;
 	GLenum f = 0, t = 0;
 	int i, k, n, alpha, salpha, zi;
@@ -961,6 +1021,12 @@ gldraw(Memtriparam *p)
 	m.v = vmax;
 	m.vx = (m.clip.min.x + m.clip.max.x)/2 - m.v/2;
 	m.vy = (m.clip.min.y + m.clip.max.y)/2 - m.v/2;
+	m.fast = fastsrc(p);
+	m.repl = (src->flags&Frepl) != 0;
+	m.bx = p->sp.x - src->r.min.x;
+	m.by = p->sp.y - src->r.min.y;
+	m.tw = Dx(src->r);
+	m.th = Dy(src->r);
 	if(ngv < (p->n/3)*Maxgv){
 		ngv = (p->n/3)*Maxgv;
 		free(gv);
@@ -985,13 +1051,23 @@ gldraw(Memtriparam *p)
 	if(!srcbind(p, &tr, &salpha))
 		return 0;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, salpha ? GL_ALPHA : GL_ONE);
+	if(m.fast){
+		k = (p->mode&Tsmooth) ? GL_LINEAR : GL_NEAREST;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, k);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, k);
+		k = m.repl ? GL_REPEAT : GL_CLAMP_TO_BORDER;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, k);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, k);
+		glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, zero4);
+	}
 	if((fb = pairfbo(gd, gz)) == 0)
 		return 0;
 	glBindFramebuffer(GL_FRAMEBUFFER, fb);
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 
-	pg = &progs[(src->flags&Frepl) != 0][(p->mode&Tsmooth) != 0];
+	pg = m.fast ? &progsampler : &progs[(src->flags&Frepl) != 0][(p->mode&Tsmooth) != 0];
 	glUseProgram(pg->p);
+	glUniform2f(pg->tsize, m.tw, m.th);
 	glUniform1i(pg->tex, 0);
 	glUniform2i(pg->sp, p->sp.x, p->sp.y);
 	glUniform4i(pg->clip, src->clipr.min.x, src->clipr.min.y, src->clipr.max.x, src->clipr.max.y);
@@ -1120,6 +1196,7 @@ enum
 	Tile	= 32,
 	Ntile	= 8,	/* a side */
 	Side	= Tile*Ntile,
+	Nbq	= (Side/8)*(Side/8),
 };
 
 static uvlong	seed;
@@ -1213,6 +1290,7 @@ selftest(void)
 	static int zbits[Nz] = { 16, 24, 32 };
 	static char *tiername[] = { "gold", "silver", "bronze", "iron" };
 	Vertex t1[3*Ntile*Ntile], t2[3*Ntile*Ntile], *v;
+	static Vertex bq[6*Nbq];	/* 8×8 quads */
 	Memimage *src, *g1, *g2, *r1, *r2, *zr, *zg;
 	double m[Ntile*Ntile], a, b, A, e, unit, bound, worst[Nz];
 	int i, j, k, x, y, ncov, gap, tie, tier[Nz];
@@ -1344,6 +1422,54 @@ selftest(void)
 	}
 	if(ncov && gltest.coverage == 2)
 		gltest.coverage = 1;
+
+	/*
+	 * Bilinear through the sampler against the shader's own, exact
+	 * (§5.4): a GPU whose filter weights are coarse (V3D's) misses
+	 * the colour tolerance, and then bilinear takes the shader.
+	 */
+	freememimage(src);
+	src = allocmemimage(Rect(0, 0, 7, 5), RGBA32);
+	if(src != nil){
+		uchar b[7*5*4];
+
+		for(i=0; i<sizeof b; i++)
+			b[i] = rnd();
+		loadmemimage(src, src->r, b, sizeof b);
+		src->flags |= Frepl;
+		src->clipr = Rect(-0x3FFFFFFF, -0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF);
+		/* one sample point per quad, u, v the same on its six vertices (§4) */
+		memset(bq, 0, sizeof bq);
+		for(i=0; i<Nbq; i++){
+			x = rnd()%(14<<16) - (7<<16);
+			y = rnd()%(10<<16) - (5<<16);
+			for(k=0; k<6; k++){
+				bq[6*i+k].xy.x = 16*((i%32)*8 + ((k == 1 || k == 2 || k == 4) ? 8 : 0));
+				bq[6*i+k].xy.y = 16*((i/32)*8 + ((k == 2 || k == 4 || k == 5) ? 8 : 0));
+				bq[6*i+k].c = 0xFFFFFFFF;
+				bq[6*i+k].q = 1;
+				bq[6*i+k].uv = Pt(x, y);
+			}
+		}
+		memfillcolor(g1, 0);
+		memfillcolor(g2, 0);
+		drawboth(1, g1, nil, src, bq, 6*Nbq, Tsmooth);
+		nosampler = 1;
+		drawboth(1, g2, nil, src, bq, 6*Nbq, Tsmooth);
+		nosampler = 0;
+		gltest.bilinear = 0;
+		for(y=0; y<Side; y++)
+		for(x=0; x<Side; x++){
+			z = px(g1, x, y);
+			kz = px(g2, x, y);
+			for(k=0; k<32; k+=8){
+				i = abs((int)(z>>k & 0xFF) - (int)(kz>>k & 0xFF));
+				if(i > gltest.bilinear)
+					gltest.bilinear = i;
+			}
+		}
+		samplersmooth = gltest.bilinear <= 1;
+	}
 	freememimage(src);
 	freememimage(g1);
 	freememimage(g2);
@@ -1425,8 +1551,8 @@ glinit(void)
 	for(vmax=Vmax; vmax > vp[0] || vmax > vp[1]; vmax /= 2)
 		;
 
-	for(i=0; i<4; i++)
-		if(!mkprog(&progs[i>>1][i&1], i>>1, i&1)){
+	for(i=0; i<5; i++)
+		if(!(i < 4 ? mkprog(&progs[i>>1][i&1], i>>1, i&1, 0) : mkprog(&progsampler, 0, 0, 1))){
 			fprint(2, "devdraw: gl: shaders do not link\n");
 			rel();
 			return 0;
@@ -1467,6 +1593,8 @@ glinit(void)
 		for(i=0; i<Nz && gltest.tier[i] != nil; i++)
 			p = seprint(p, e, "; %s %s (worst %.2f of silver)", i == 0 ? "Z16" : i == 1 ? "Z24X8" : "ZAUTO",
 				gltest.tier[i], gltest.worst[i]);
+		p = seprint(p, e, "; bilinear by %s (sampler off by %d)",
+			samplersmooth ? "the sampler" : "the shader", gltest.bilinear);
 		fprint(2, "%s\n", buf);
 	}
 	rel();

@@ -25,6 +25,7 @@ struct Gltest
 	char	*tier[3];	/* Z16, Z24X8, ZAUTO: "gold", "silver", "bronze", "iron" */
 	double	worst[3];	/* worst error / silver bound */
 	long	npix[3];
+	int	bilinear;	/* the sampler's bilinear against exact: worst channel */
 };
 extern Gltest	gltest;
 int	glinit(void);
