@@ -97,7 +97,7 @@ enum
 };
 
 static int	inited, on;
-static GLuint	prog, vao, vbo;
+static GLuint	vao, vbo;
 static GLuint	stex;
 static int	sw, sh;	/* allocated size of stex */
 static int	maxtex, vmax;
@@ -121,14 +121,19 @@ rel(void)
 }
 static Pair	pairs[Npair];
 static int	npair;
-static GLint	usp, uclip, usr, utr, urepl, usmooth, uzdisc, utex;
+typedef struct Prog Prog;
+struct Prog
+{
+	GLuint	p;
+	GLint	sp, clip, sr, tr, zdisc, tex;
+};
+static Prog	progs[2][2];	/* [replicated src][bilinear] */
 static Gv	*gv;
 static int	ngv;
 static float	*zf;
 static int	nzf;
 
 static char vs[] =
-	"#version 140\n"	/* GL 3.1, as the Raspberry Pi 5's V3D has */
 	"in vec4 pos;\n"
 	"in vec4 col;\n"
 	"in vec2 uv;\n"
@@ -138,8 +143,12 @@ static char vs[] =
 	"flat out ivec2 vbase;\n"
 	"void main(){ gl_Position = pos; vc = col; vuv = uv; vbase = base; }\n";
 
+/*
+ * Compiled four times, for REPL (src replicated) and SMOOTH (bilinear),
+ * so that each program does only what it needs: a GPU such as V3D
+ * runs fewer fragments at once when a shader needs many registers.
+ */
 static char fs[] =
-	"#version 140\n"
 	"noperspective in vec4 vc;\n"
 	"smooth in vec2 vuv;\n"
 	"flat in ivec2 vbase;\n"
@@ -148,27 +157,49 @@ static char fs[] =
 	"uniform ivec4 clip;\n"	/* src->clipr */
 	"uniform ivec4 sr;\n"	/* src->r */
 	"uniform ivec4 tr;\n"	/* the texels in tex */
-	"uniform int repl, smoothing, zdiscard;\n"
+	"uniform int zdiscard;\n"
 	"out vec4 o;\n"
-	"int wrap(int a, int n){ return a >= 0 ? a % n : n-1 - (-a-1) % n; }\n"
-	"vec4 texel(ivec2 p){\n"
-	"	p += sp;\n"
-	"	if(p.x < clip.x || p.y < clip.y || p.x >= clip.z || p.y >= clip.w) return vec4(0.0);\n"
-	"	if(repl != 0) p = sr.xy + ivec2(wrap(p.x - sr.x, sr.z - sr.x), wrap(p.y - sr.y, sr.w - sr.y));\n"
+	/* a mod n, n > 0; in float where exact: V3D divides integers in software */
+	"int wrap(int a, int n){\n"
+	"	if(abs(a) >= 4194304) return a >= 0 ? a % n : n-1 - (-a-1) % n;\n"
+	"	int r = a - n*int(floor(float(a)/float(n)));\n"
+	"	if(r < 0) r += n; else if(r >= n) r -= n;\n"
+	"	return r;\n"
+	"}\n"
+	"ivec2 wrap2(ivec2 p){\n"
+	"#if REPL\n"
+	"	return sr.xy + ivec2(wrap(p.x - sr.x, sr.z - sr.x), wrap(p.y - sr.y, sr.w - sr.y));\n"
+	"#else\n"
+	"	return p;\n"
+	"#endif\n"
+	"}\n"
+	/* p after clipr and replication */
+	"vec4 fetch(ivec2 p){\n"
 	"	if(p.x < tr.x || p.y < tr.y || p.x >= tr.z || p.y >= tr.w) return vec4(0.0);\n"
 	"	return round(texelFetch(tex, p - tr.xy, 0) * 255.0);\n"
 	"}\n"
 	"void main(){\n"
 	"	vec4 s;\n"
-	"	if(smoothing == 0)\n"
-	"		s = texel(vbase + ivec2(floor(vuv)));\n"
-	"	else{\n"
-	"		vec2 a = vuv - 0.5, f = floor(a), g = a - f;\n"
-	"		ivec2 p = vbase + ivec2(f);\n"
-	"		vec4 s0 = texel(p), s1 = texel(p + ivec2(1, 0));\n"
-	"		vec4 s2 = texel(p + ivec2(0, 1)), s3 = texel(p + ivec2(1, 1));\n"
-	"		s = floor(mix(mix(s0, s1, g.x), mix(s2, s3, g.x), g.y) + 0.5);\n"
-	"	}\n"
+	"#if SMOOTH\n"
+	"	vec2 a = vuv - 0.5, f = floor(a), g = a - f;\n"
+	"	ivec2 p = vbase + ivec2(f) + sp, q = p + 1;\n"
+	"	ivec2 wp = wrap2(p), wq = wp + 1;\n"
+	"#if REPL\n"
+	"	if(wq.x >= sr.z) wq.x = sr.x;\n"
+	"	if(wq.y >= sr.w) wq.y = sr.y;\n"
+	"#endif\n"
+	"	bool x0 = p.x >= clip.x && p.x < clip.z, x1 = q.x >= clip.x && q.x < clip.z;\n"
+	"	bool y0 = p.y >= clip.y && p.y < clip.w, y1 = q.y >= clip.y && q.y < clip.w;\n"
+	"	vec4 s0 = x0 && y0 ? fetch(wp) : vec4(0.0);\n"
+	"	vec4 s1 = x1 && y0 ? fetch(ivec2(wq.x, wp.y)) : vec4(0.0);\n"
+	"	vec4 s2 = x0 && y1 ? fetch(ivec2(wp.x, wq.y)) : vec4(0.0);\n"
+	"	vec4 s3 = x1 && y1 ? fetch(wq) : vec4(0.0);\n"
+	"	s = floor(mix(mix(s0, s1, g.x), mix(s2, s3, g.x), g.y) + 0.5);\n"
+	"#else\n"
+	"	ivec2 p = vbase + ivec2(floor(vuv)) + sp;\n"
+	"	if(p.x < clip.x || p.y < clip.y || p.x >= clip.z || p.y >= clip.w) s = vec4(0.0);\n"
+	"	else s = fetch(wrap2(p));\n"
+	"#endif\n"
 	"	uvec4 c = uvec4(clamp(floor(vc + 0.5), 0.0, 255.0));\n"
 	"	uvec4 t = uvec4(s)*c + 128u;\n"	/* CALC11 */
 	"	t = (t + (t >> 8u)) >> 8u;\n"
@@ -214,15 +245,20 @@ zindex(u32int chan)
 	return -1;
 }
 
+/* GLSL 1.40, as GL 3.1 has (the Raspberry Pi 5's V3D) */
 static GLuint
-shader(GLenum type, char *s)
+shader(GLenum type, char *defs, char *s)
 {
 	GLuint sh;
 	GLint ok;
 	char log[1024];
+	char *src[3];
 
+	src[0] = "#version 140\n";
+	src[1] = defs != nil ? defs : "";
+	src[2] = s;
 	sh = glCreateShader(type);
-	glShaderSource(sh, 1, (const char**)&s, nil);
+	glShaderSource(sh, 3, (const char**)src, nil);
 	glCompileShader(sh);
 	glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
 	if(!ok){
@@ -231,6 +267,34 @@ shader(GLenum type, char *s)
 		return 0;
 	}
 	return sh;
+}
+
+static int
+mkprog(Prog *g, int repl, int smooth)
+{
+	char defs[64];
+	GLint ok;
+
+	snprint(defs, sizeof defs, "#define REPL %d\n#define SMOOTH %d\n", repl, smooth);
+	g->p = glCreateProgram();
+	glAttachShader(g->p, shader(GL_VERTEX_SHADER, nil, vs));
+	glAttachShader(g->p, shader(GL_FRAGMENT_SHADER, defs, fs));
+	glBindAttribLocation(g->p, 0, "pos");
+	glBindAttribLocation(g->p, 1, "col");
+	glBindAttribLocation(g->p, 2, "uv");
+	glBindAttribLocation(g->p, 3, "base");
+	glBindFragDataLocation(g->p, 0, "o");
+	glLinkProgram(g->p);
+	glGetProgramiv(g->p, GL_LINK_STATUS, &ok);
+	if(!ok)
+		return 0;
+	g->sp = glGetUniformLocation(g->p, "sp");
+	g->clip = glGetUniformLocation(g->p, "clip");
+	g->sr = glGetUniformLocation(g->p, "sr");
+	g->tr = glGetUniformLocation(g->p, "tr");
+	g->zdisc = glGetUniformLocation(g->p, "zdiscard");
+	g->tex = glGetUniformLocation(g->p, "tex");
+	return 1;
 }
 
 static GLuint
@@ -574,19 +638,23 @@ struct Map
 };
 
 static void
-emit(Map *m, Gv *g, long double x, long double y, long double z, long double c[4],
-	long double q, long double u, long double v, int bu, int bv)
+emit(Map *m, Gv *g, double x, double y, double z, double c[4],
+	double q, double u, double v, int bu, int bv)
 {
 	double w, nx, ny;
 	int i;
 
-	/* x, y: 28.4 from the texture's origin; q in (0, 1], the triangle's largest is 1 */
-	w = 1/(double)q;
-	nx = ((double)x/16 - m->vx)*2/m->v - 1;
-	ny = ((double)y/16 - m->vy)*2/m->v - 1;
+	/*
+	 * x, y: 28.4 from the texture's origin; q in (0, 1], the
+	 * triangle's largest is 1. In double, not long double: on arm64
+	 * that is 128 bits in software, and it all goes to float.
+	 */
+	w = 1/q;
+	nx = (x/16 - m->vx)*2/m->v - 1;
+	ny = (y/16 - m->vy)*2/m->v - 1;
 	g->pos[0] = nx*w;
 	g->pos[1] = ny*w;
-	g->pos[2] = (double)z/4294967296.0*w;
+	g->pos[2] = z/4294967296.0*w;
 	g->pos[3] = w;
 	for(i=0; i<4; i++)
 		g->c[i] = c[i];
@@ -642,7 +710,8 @@ static int
 tri(Map *m, Vertex *v, u32int mode, Gv *g)
 {
 	vlong x[3], y[3], o, cx, cy, lim;
-	long double c[3][4], q[3], u[3], vv[3], lam[3], A, lc[4], lq, lu, lv, lz;
+	double c[3][4], q[3], u[3], vv[3], dc[4];
+	long double lam[3], A, lc[4], lq, lu, lv, lz;
 	Pt2 a[16], b[16];
 	u32int qmax;
 	int i, j, k, n, bu, bv, front, cull, inside;
@@ -674,9 +743,9 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 			inside = 0;
 		for(j=0; j<4; j++)
 			c[i][j] = v[i].c >> (24-8*j) & 0xFF;
-		q[i] = (long double)v[i].q / qmax;
-		u[i] = ((vlong)v[i].uv.x - ((vlong)bu<<16)) / 65536.0L;
-		vv[i] = ((vlong)v[i].uv.y - ((vlong)bv<<16)) / 65536.0L;
+		q[i] = (double)v[i].q / qmax;
+		u[i] = ((vlong)v[i].uv.x - ((vlong)bu<<16)) / 65536.0;
+		vv[i] = ((vlong)v[i].uv.y - ((vlong)bv<<16)) / 65536.0;
 	}
 	if(inside){
 		for(i=0; i<3; i++)
@@ -716,7 +785,9 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 			for(k=0; k<4; k++)
 				lc[k] += lam[i]*c[i][k];
 		}
-		emit(m, &g[3*n+j], a[j].x, a[j].y, lz, lc, lq, lu/lq, lv/lq, bu, bv);
+		for(k=0; k<4; k++)
+			dc[k] = lc[k];
+		emit(m, &g[3*n+j], a[j].x, a[j].y, lz, dc, lq, lu/lq, lv/lq, bu, bv);
 	}
 	/* a fan; the polygon's vertices were put after the 3(n-2) used */
 	k = 0;
@@ -852,6 +923,7 @@ gldraw(Memtriparam *p)
 	Rectangle r, tr;
 	Gimg *gd, *gz;
 	GLuint fb;
+	Prog *pg;
 	Map m;
 	GLenum f = 0, t = 0;
 	int i, k, n, alpha, salpha, zi;
@@ -918,15 +990,14 @@ gldraw(Memtriparam *p)
 	glBindFramebuffer(GL_FRAMEBUFFER, fb);
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 
-	glUseProgram(prog);
-	glUniform1i(utex, 0);
-	glUniform2i(usp, p->sp.x, p->sp.y);
-	glUniform4i(uclip, src->clipr.min.x, src->clipr.min.y, src->clipr.max.x, src->clipr.max.y);
-	glUniform4i(usr, src->r.min.x, src->r.min.y, src->r.max.x, src->r.max.y);
-	glUniform4i(utr, tr.min.x, tr.min.y, tr.max.x, tr.max.y);
-	glUniform1i(urepl, (src->flags&Frepl) != 0);
-	glUniform1i(usmooth, (p->mode&Tsmooth) != 0);
-	glUniform1i(uzdisc, p->op == SoverD);
+	pg = &progs[(src->flags&Frepl) != 0][(p->mode&Tsmooth) != 0];
+	glUseProgram(pg->p);
+	glUniform1i(pg->tex, 0);
+	glUniform2i(pg->sp, p->sp.x, p->sp.y);
+	glUniform4i(pg->clip, src->clipr.min.x, src->clipr.min.y, src->clipr.max.x, src->clipr.max.y);
+	glUniform4i(pg->sr, src->r.min.x, src->r.min.y, src->r.max.x, src->r.max.y);
+	glUniform4i(pg->tr, tr.min.x, tr.min.y, tr.max.x, tr.max.y);
+	glUniform1i(pg->zdisc, p->op == SoverD);
 
 	glViewport(m.vx, m.vy, m.v, m.v);
 	glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
@@ -1354,29 +1425,12 @@ glinit(void)
 	for(vmax=Vmax; vmax > vp[0] || vmax > vp[1]; vmax /= 2)
 		;
 
-	prog = glCreateProgram();
-	glAttachShader(prog, shader(GL_VERTEX_SHADER, vs));
-	glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs));
-	glBindAttribLocation(prog, 0, "pos");
-	glBindAttribLocation(prog, 1, "col");
-	glBindAttribLocation(prog, 2, "uv");
-	glBindAttribLocation(prog, 3, "base");
-	glBindFragDataLocation(prog, 0, "o");
-	glLinkProgram(prog);
-	glGetProgramiv(prog, GL_LINK_STATUS, &i);
-	if(!i){
-		fprint(2, "devdraw: gl: shaders do not link\n");
-		rel();
-		return 0;
-	}
-	usp = glGetUniformLocation(prog, "sp");
-	uclip = glGetUniformLocation(prog, "clip");
-	usr = glGetUniformLocation(prog, "sr");
-	utr = glGetUniformLocation(prog, "tr");
-	urepl = glGetUniformLocation(prog, "repl");
-	usmooth = glGetUniformLocation(prog, "smoothing");
-	uzdisc = glGetUniformLocation(prog, "zdiscard");
-	utex = glGetUniformLocation(prog, "tex");
+	for(i=0; i<4; i++)
+		if(!mkprog(&progs[i>>1][i&1], i>>1, i&1)){
+			fprint(2, "devdraw: gl: shaders do not link\n");
+			rel();
+			return 0;
+		}
 
 	glGenVertexArrays(1, &vao);
 	glBindVertexArray(vao);
