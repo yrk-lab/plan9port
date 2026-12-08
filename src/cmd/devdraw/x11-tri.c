@@ -133,6 +133,13 @@ memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 		for(i=0; i<k; i++)
 			recvul(donec);
 	}
-	if(onx(par->dst) && rectclip(&clipr, par->dst->r))
-		_xputxdata(par->dst, clipr);
+	tridone(par->dst, clipr);
+}
+
+/* r of dst was drawn in memory, by memtridraw or hwtriangles */
+void
+tridone(Memimage *dst, Rectangle r)
+{
+	if(onx(dst) && rectclip(&r, dst->r))
+		_xputxdata(dst, r);
 }

@@ -103,4 +103,5 @@ extern void	_xfillcolor(Memimage*, Rectangle, u32int);
 extern void	_xfreexdata(Memimage*);
 extern XImage	*_xgetxdata(Memimage*, Rectangle);
 extern void	_xputxdata(Memimage*, Rectangle);
+extern void	tridone(Memimage*, Rectangle);	/* x11-tri.c */
 

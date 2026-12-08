@@ -1,0 +1,29 @@
+/*
+ * Triangles ('T') through OpenGL (gl-tri.c), and what each platform
+ * gives it: a GL 3.3 core context with glClipControl (gl-egl.c on
+ * Linux), and the window system's flush of pixels drawn in memory
+ * (tridone, x11-tri.c).
+ */
+
+/* platform */
+int	glctxinit(char *err, int nerr);	/* 1 if a context was made */
+void	glctxacquire(void);	/* current on the calling thread */
+void	glctxrelease(void);
+extern void	(*glclipcontrol)(GLenum, GLenum);
+
+/* window system */
+void	tridone(Memimage*, Rectangle);
+
+/* gl-tri.c, for tests */
+typedef struct Gltest Gltest;
+struct Gltest
+{
+	char	renderer[128];
+	int	on;	/* hwtriangles draws through GL */
+	int	coverage;	/* 2 exact as memdraw, 1 exactly one on shared edges, 0 neither */
+	char	*tier[3];	/* Z16, Z24X8, ZAUTO: "gold", "silver", "bronze", "iron" */
+	double	worst[3];	/* worst error / silver bound */
+	long	npix[3];
+};
+extern Gltest	gltest;
+int	glinit(void);

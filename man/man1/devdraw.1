@@ -68,6 +68,44 @@ there is no way to type
 variants,
 so there is no access to keyboard shortcuts for
 undo, redo, cut, and paste.
+.SS "Triangles through OpenGL
+.PP
+Where
+.I devdraw
+was built with EGL and OpenGL (Linux),
+it draws triangles (the
+.B T
+message of
+.MR draw 3 )
+with the GPU through OpenGL 3.3 or later with
+.BR glClipControl ,
+rendering offscreen and reading the pixels back into its images.
+At its first triangles it tests the GPU against its own software rasterizer:
+a GPU that leaves gaps or double hits on shared edges is not used.
+Depth then meets the tolerances of
+.MR memdraw 3 ,
+not always its exact values.
+The environment variable
+.B devdrawgl
+chooses:
+unset, OpenGL is used if it is a GPU's, not a software renderer such as Mesa's llvmpipe;
+.B on
+or
+.BR 1 ,
+whenever there is OpenGL;
+.BR v ,
+the same, and the test's result is printed on standard error;
+.B 0
+or
+.BR off ,
+never.
+Setting
+.B DEVDRAWGL=no
+in
+.B \*9/config
+builds
+.I devdraw
+without OpenGL.
 .SH SOURCE
 .B \*9/src/cmd/devdraw
 .SH "SEE ALSO

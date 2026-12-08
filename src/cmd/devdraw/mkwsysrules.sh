@@ -54,6 +54,13 @@ if [ $WSYSTYPE = x11 ]; then
 	XO=`ls x11-*.c 2>/dev/null | sed 's/\.c$/.o/'`
 	echo 'WSYSOFILES=$WSYSOFILES '$XO
 	echo 'WSYSHFILES=x11-inc.h x11-keysym2ucs.h x11-memdraw.h'
+	# triangles ('T') through OpenGL, where EGL and GL can be built
+	# against; DEVDRAWGL=no in $PLAN9/config leaves them to memdraw
+	if [ "x$DEVDRAWGL" != xno -a -f /usr/include/EGL/egl.h -a -f /usr/include/GL/glcorearb.h ]; then
+		echo 'WSYSOFILES=$WSYSOFILES gl-tri.o gl-egl.o'
+		echo 'WSYSHFILES=$WSYSHFILES gl-tri.h'
+		echo 'LDFLAGS=$LDFLAGS -lEGL -lGL'
+	fi
 elif [ $WSYSTYPE = mac ]; then
 	echo 'WSYSOFILES=$WSYSOFILES mac-draw.o mac-screen.o'
 	echo 'WSYSHFILES='
