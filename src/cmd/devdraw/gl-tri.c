@@ -49,6 +49,15 @@
  * start-up test (glinit) measures the tier of each (§5.5, Q41) and
  * checks coverage on shared edges.
  *
+ * GLES 2 with extensions (es: the Raspberry Pi 3's VC4), where there
+ * is no GL 3.1: the sampler path alone (else memdraw), in a GLSL ES
+ * shader; depth by window z (no glClipControl) in Z16 and Z24X8 (no
+ * ZAUTO); clears by glClear; no copies on the GPU. VC4 breaks ties on
+ * edges bottom-right, not top-left, so each image is kept turned 180°
+ * in its texture (rot180), which makes the one rule the other; and it
+ * puts a vertex a 1/16 pixel step off when 1/w is inexact, which emit
+ * makes up for. Off unless asked for: see glinit.
+ *
  * Refused, so memdraw draws: dst not one of the 32-bit formats with
  * 8-bit channels, src sharing dst's pixels, an image larger than the
  * GPU's textures, a depth buffer not aligned with dst's texture, or GL
@@ -73,6 +82,7 @@ struct Gv
 	float	c[4];	/* 0..255 */
 	float	uv[2];	/* texels, from base */
 	int	base[2];	/* whole texels of the triangle's first vertex */
+	float	fbase[2];	/* the same, for GLES 2, which has no integer attributes */
 };
 
 typedef struct Gimg Gimg;
@@ -112,8 +122,9 @@ static int	sw, sh;	/* allocated size of stex */
 static int	maxtex, vmax;
 static Gimg	*gimgs;
 static int	ctxdepth;
-static int	glpending;
-static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */	/* GL drew in a window system's buffer, not yet finished */
+static int	glpending;	/* GL drew in a window system's buffer, not yet finished */
+static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */
+static int	es;	/* GLES 2 (glctxes): the sampler path alone, no ZAUTO */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
 
 /* the context current, nested: memsync may come while it is */
@@ -136,7 +147,7 @@ typedef struct Prog Prog;
 struct Prog
 {
 	GLuint	p;
-	GLint	sp, clip, sr, tr, zdisc, tex, tsize;
+	GLint	sp, clip, sr, tr, zdisc, tex, tsize, noalpha;
 };
 static Prog	progs[2][2];	/* [replicated src][bilinear], sampling by hand */
 static Prog	progsampler;	/* sampling by the GPU's sampler */
@@ -224,10 +235,65 @@ static char fs[] =
 	"	o = vec4(t) / 255.0;\n"
 	"}\n";
 
+/*
+ * GLES 2 (GLSL ES 1.00): the sampler path alone. No noperspective: c
+ * comes multiplied by w, and gl_FragCoord.w, 1/w interpolated on the
+ * screen, undoes the GPU's perspective; no flat or integer attributes:
+ * base is a float, the same at each vertex, rounded. CALC11 in float,
+ * exact below 2^24.
+ */
+static char vses[] =
+	"attribute vec4 pos;\n"
+	"attribute vec4 col;\n"
+	"attribute vec2 uv;\n"
+	"attribute vec2 base;\n"
+	"varying vec4 vc;\n"
+	"varying vec2 vuv;\n"
+	"varying vec2 vbase;\n"
+	"void main(){ gl_Position = pos; vc = col; vuv = uv; vbase = base; }\n";
+
+static char fses[] =
+	"precision highp float;\n"
+	"varying vec4 vc;\n"
+	"varying vec2 vuv;\n"
+	"varying vec2 vbase;\n"
+	"uniform sampler2D tex;\n"
+	"uniform vec2 tsize;\n"
+	"uniform int zdiscard;\n"
+	"uniform int noalpha;\n"
+	"void main(){\n"
+	/* the texture turned 180° (rot180) */
+	"	vec4 s = floor(texture2D(tex, 1.0 - (floor(vbase + 0.5) + vuv) / tsize) * 255.0 + 0.5);\n"
+	"	if(noalpha != 0) s.a = 255.0;\n"
+	"	vec4 c = clamp(floor(vc * gl_FragCoord.w + 0.5), 0.0, 255.0);\n"
+	"	vec4 t = s*c + 128.0;\n"
+	"	t = floor((t + floor(t / 256.0)) / 256.0);\n"
+	"	if(zdiscard != 0 && t == vec4(0.0)) discard;\n"
+	"	gl_FragColor = t / 255.0;\n"
+	"}\n";
+
 /* how a Memimage's pixels go to and from GL: 32 bits, 8-bit channels */
 static int
 pixfmt(u32int chan, GLenum *f, GLenum *t, int *alpha)
 {
+	if(es){
+		/* bytes in memory order: BGRA (EXT_texture_format_BGRA8888) or RGBA; RGBA32's reversed (pixswap) */
+		*t = GL_UNSIGNED_BYTE;
+		switch(chan){
+		case ARGB32:
+		case XRGB32:
+			*f = GL_BGRA;
+			*alpha = chan == ARGB32;
+			return 1;
+		case RGBA32:
+		case ABGR32:
+		case XBGR32:
+			*f = GL_RGBA;
+			*alpha = chan != XBGR32;
+			return 1;
+		}
+		return 0;
+	}
 	switch(chan){
 	case RGBA32:
 		*f = GL_RGBA; *t = GL_UNSIGNED_INT_8_8_8_8; *alpha = 1;
@@ -246,6 +312,74 @@ pixfmt(u32int chan, GLenum *f, GLenum *t, int *alpha)
 		return 1;
 	}
 	return 0;
+}
+
+/* GLES 2 has no packed types: RGBA32's bytes are reversed in each pixel on the way */
+static int
+pixswap(u32int chan)
+{
+	return es && chan == RGBA32;
+}
+
+static uchar	*swb;
+static int	nswb;
+
+static uchar*
+swapbuf(int n)
+{
+	if(n > nswb){
+		free(swb);
+		swb = malloc(n);
+		nswb = swb != nil ? n : 0;
+	}
+	return swb;
+}
+
+/*
+ * GLES 2 keeps each image turned 180° (rot): VC4 breaks ties on
+ * edges bottom-right, and turned, that is memdraw's top-left (§7.2).
+ * w×h pixels of n bytes from s to d, turned: d's first row is s's
+ * last, backwards; with rev, each pixel's bytes reversed too.
+ */
+static void
+rot180(uchar *d, int dstride, uchar *s, int sstride, int w, int h, int n, int rev)
+{
+	uchar *p, *q;
+	int x, k;
+
+	s += (h-1)*sstride + (w-1)*n;
+	for(; h > 0; h--, d += dstride, s -= sstride)
+		for(x=0, p=d, q=s; x<w; x++, p+=n, q-=n){
+			if(rev)
+				for(k=0; k<n; k++)
+					p[k] = q[n-1-k];
+			else if(n == 4)
+				*(u32int*)p = *(u32int*)q;
+			else
+				for(k=0; k<n; k++)
+					p[k] = q[k];
+		}
+}
+
+/* r of g's image in its texture, as GLES 2 keeps it, turned */
+static Rectangle
+rotrect(Gimg *g, Rectangle r)
+{
+	return Rect(g->r.max.x - r.max.x, g->r.max.y - r.max.y, g->r.max.x - r.min.x, g->r.max.y - r.min.y);
+}
+
+/* depth texture tex of kind as the bound framebuffer's depth */
+static void
+attachz(GLuint tex, int kind)
+{
+	if(kind == 1 && es){
+		/* no DEPTH_STENCIL_ATTACHMENT in GLES 2 */
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+		return;
+	}
+	glFramebufferTexture2D(GL_FRAMEBUFFER, kind == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+		GL_TEXTURE_2D, tex, 0);
 }
 
 static int
@@ -271,7 +405,7 @@ shader(GLenum type, char *defs, char *s)
 	char log[1024];
 	char *src[3];
 
-	src[0] = "#version 140\n";
+	src[0] = es ? "#version 100\n" : "#version 140\n";
 	src[1] = defs != nil ? defs : "";
 	src[2] = s;
 	sh = glCreateShader(type);
@@ -295,13 +429,14 @@ mkprog(Prog *g, int repl, int smooth, int sampler)
 	snprint(defs, sizeof defs, "#define REPL %d\n#define SMOOTH %d\n#define SAMPLER %d\n",
 		repl, smooth, sampler);
 	g->p = glCreateProgram();
-	glAttachShader(g->p, shader(GL_VERTEX_SHADER, nil, vs));
-	glAttachShader(g->p, shader(GL_FRAGMENT_SHADER, defs, fs));
+	glAttachShader(g->p, shader(GL_VERTEX_SHADER, nil, es ? vses : vs));
+	glAttachShader(g->p, shader(GL_FRAGMENT_SHADER, defs, es ? fses : fs));
 	glBindAttribLocation(g->p, 0, "pos");
 	glBindAttribLocation(g->p, 1, "col");
 	glBindAttribLocation(g->p, 2, "uv");
 	glBindAttribLocation(g->p, 3, "base");
-	glBindFragDataLocation(g->p, 0, "o");
+	if(!es)
+		glBindFragDataLocation(g->p, 0, "o");
 	glLinkProgram(g->p);
 	glGetProgramiv(g->p, GL_LINK_STATUS, &ok);
 	if(!ok)
@@ -313,6 +448,7 @@ mkprog(Prog *g, int repl, int smooth, int sampler)
 	g->zdisc = glGetUniformLocation(g->p, "zdiscard");
 	g->tex = glGetUniformLocation(g->p, "tex");
 	g->tsize = glGetUniformLocation(g->p, "tsize");
+	g->noalpha = glGetUniformLocation(g->p, "noalpha");
 	return 1;
 }
 
@@ -326,7 +462,8 @@ newtex(GLenum ifmt, int w, int h, GLenum f, GLenum t)
 	glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, f, t, nil);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+	if(!es)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	return x;
 }
 
@@ -375,6 +512,8 @@ gimg(Memimage *m, int kind)
 		return nil;
 	if(kind < 0 && !pixfmt(m->chan, &f, &t, &a))
 		return nil;
+	if(kind == 2 && es)
+		return nil;	/* no float depth in GLES 2 */
 	g = mallocz(sizeof *g, 1);
 	if(g == nil)
 		return nil;
@@ -386,25 +525,31 @@ gimg(Memimage *m, int kind)
 	g->kind = kind;
 	switch(kind){
 	case -1:
-		if(!nowin && glwinbuf(m) != 0){
+		if(!nowin && !es && glwinbuf(m) != 0){	/* GLES 2 keeps images turned: not a window system's */
 			glGenTextures(1, &g->tex);
 			if(glbindwin(glwinbuf(m), g->tex, &g->win)){
 				g->winbuf = glwinbuf(m);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				if(!es)
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 				break;
 			}
 			glDeleteTextures(1, &g->tex);
 			g->win = nil;
 		}
-		g->tex = newtex(GL_RGBA8, Dx(m->r), Dy(m->r), GL_RGBA, GL_UNSIGNED_BYTE);
+		if(es)	/* the internal format is the format */
+			g->tex = newtex(f, Dx(m->r), Dy(m->r), f, t);
+		else
+			g->tex = newtex(GL_RGBA8, Dx(m->r), Dy(m->r), GL_RGBA, GL_UNSIGNED_BYTE);
 		break;
 	case 0:
-		g->tex = newtex(GL_DEPTH_COMPONENT16, Dx(m->r), Dy(m->r), GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT);
+		g->tex = newtex(es ? GL_DEPTH_COMPONENT : GL_DEPTH_COMPONENT16, Dx(m->r), Dy(m->r),
+			GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT);
 		break;
 	case 1:
-		g->tex = newtex(GL_DEPTH24_STENCIL8, Dx(m->r), Dy(m->r), GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
+		g->tex = newtex(es ? GL_DEPTH_STENCIL : GL_DEPTH24_STENCIL8, Dx(m->r), Dy(m->r),
+			GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
 		break;
 	case 2:
 		g->tex = newtex(GL_DEPTH_COMPONENT32F, Dx(m->r), Dy(m->r), GL_DEPTH_COMPONENT, GL_FLOAT);
@@ -421,10 +566,11 @@ gimg(Memimage *m, int kind)
 	if(kind < 0)
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->tex, 0);
 	else{
-		glFramebufferTexture2D(GL_FRAMEBUFFER, kind == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
-			GL_TEXTURE_2D, g->tex, 0);
-		glDrawBuffer(GL_NONE);
-		glReadBuffer(GL_NONE);
+		attachz(g->tex, kind);
+		if(!es){
+			glDrawBuffer(GL_NONE);
+			glReadBuffer(GL_NONE);
+		}
 	}
 	if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
 		fprint(2, "devdraw: gl: framebuffer of %R incomplete\n", m->r);
@@ -454,6 +600,47 @@ gaddr(Gimg *g, Point p)
 		+ (p.x - g->r.min.x)*(g->kind == 0 ? 2 : 4);
 }
 
+/* GLES 2: r of the CPU's pixels to g's texture, or back (read), turned (rot180) */
+static void
+esmove(Gimg *g, Rectangle r, int read)
+{
+	GLenum f = 0, t = 0;
+	Rectangle q;
+	uchar *b;
+	int a, n;
+
+	n = g->kind == 0 ? 2 : 4;
+	switch(g->kind){
+	case -1:
+		pixfmt(g->chan, &f, &t, &a);
+		break;
+	case 0:
+		f = GL_DEPTH_COMPONENT;
+		t = GL_UNSIGNED_SHORT;
+		break;
+	case 1:
+		f = GL_DEPTH_STENCIL;
+		t = GL_UNSIGNED_INT_24_8;
+		break;
+	}
+	if((b = swapbuf(n*Dx(r)*Dy(r))) == nil)
+		return;
+	q = rotrect(g, r);
+	if(read){
+		glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+		glPixelStorei(GL_PACK_ALIGNMENT, n);
+		glPixelStorei(GL_PACK_ROW_LENGTH, Dx(r));
+		glReadPixels(q.min.x, q.min.y, Dx(q), Dy(q), f, t, b);
+		rot180(gaddr(g, r.min), 4*g->width, b, n*Dx(r), Dx(r), Dy(r), n, pixswap(g->chan));
+	}else{
+		rot180(b, n*Dx(r), gaddr(g, r.min), 4*g->width, Dx(r), Dy(r), n, pixswap(g->chan));
+		glBindTexture(GL_TEXTURE_2D, g->tex);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, n);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, Dx(r));
+		glTexSubImage2D(GL_TEXTURE_2D, 0, q.min.x, q.min.y, Dx(q), Dy(q), f, t, b);
+	}
+}
+
 /* load r of the CPU's pixels into g's texture */
 static void
 load(Gimg *g, Rectangle r)
@@ -465,6 +652,10 @@ load(Gimg *g, Rectangle r)
 
 	if(!rectclip(&r, g->r))
 		return;
+	if(es){
+		esmove(g, r, 0);
+		return;
+	}
 	glBindTexture(GL_TEXTURE_2D, g->tex);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, g->kind == 0 ? 2 : 4);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, g->kind == 0 ? 2*g->width : g->width);
@@ -508,6 +699,10 @@ readback(Gimg *g, Rectangle r)
 
 	if(!rectclip(&r, g->r))
 		return;
+	if(es){
+		esmove(g, r, 1);
+		return;
+	}
 	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
 	glPixelStorei(GL_PACK_ALIGNMENT, g->kind == 0 ? 2 : 4);
 	glPixelStorei(GL_PACK_ROW_LENGTH, g->kind == 0 ? 2*g->width : g->width);
@@ -686,8 +881,7 @@ pairfbo(Gimg *c, Gimg *z)
 	glGenFramebuffers(1, &p->fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, p->fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->tex, 0);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, z->kind == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
-		GL_TEXTURE_2D, z->tex, 0);
+	attachz(z->tex, z->kind);
 	if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
 		glDeleteFramebuffers(1, &p->fbo);
 		return 0;
@@ -711,6 +905,8 @@ struct Map
 	int	repl;	/* and wrapped into it */
 	int	bx, by;	/* sp - src->r.min */
 	int	tw, th;	/* Dx, Dy of src->r */
+	int	rot;	/* GLES 2: the texture is turned 180° (rot180) */
+	int	rw, rh;	/* its size */
 };
 
 static void
@@ -726,18 +922,39 @@ emit(Map *m, Gv *g, double x, double y, double z, double c[4],
 	 * that is 128 bits in software, and it all goes to float.
 	 */
 	w = 1/q;
-	nx = (x/16 - m->vx)*2/m->v - 1;
-	ny = (y/16 - m->vy)*2/m->v - 1;
+	if(m->rot){
+		/* turned 180°, and the viewport with it */
+		nx = ((16.0*m->rw - x)/16 - (m->rw - m->vx - m->v))*2/m->v - 1;
+		ny = ((16.0*m->rh - y)/16 - (m->rh - m->vy - m->v))*2/m->v - 1;
+	}else{
+		nx = (x/16 - m->vx)*2/m->v - 1;
+		ny = (y/16 - m->vy)*2/m->v - 1;
+	}
+	if(es){
+		/*
+		 * VC4 takes x·(1/w) to its 1/16 pixel grid from the viewport's
+		 * centre toward zero, and its 1/w is not exact: w = 3 put
+		 * vertices a step off. Half a step further out, it lands on
+		 * the step meant.
+		 */
+		if(nx != 0)
+			nx += (nx > 0 ? 1 : -1)/(16.0*m->v);
+		if(ny != 0)
+			ny += (ny > 0 ? 1 : -1)/(16.0*m->v);
+	}
 	g->pos[0] = nx*w;
 	g->pos[1] = ny*w;
-	g->pos[2] = z/4294967296.0*w;
+	/* GLES 2 has no glClipControl: window z is (z+1)/2 */
+	g->pos[2] = (es ? z/2147483648.0 - 1 : z/4294967296.0)*w;
 	g->pos[3] = w;
 	for(i=0; i<4; i++)
-		g->c[i] = c[i];
+		g->c[i] = es ? c[i]*w : c[i];	/* GLES 2: no noperspective, undone by gl_FragCoord.w */
 	g->uv[0] = u;
 	g->uv[1] = v;
 	g->base[0] = bu;
 	g->base[1] = bv;
+	g->fbase[0] = bu;
+	g->fbase[1] = bv;
 }
 
 typedef struct Pt2 Pt2;
@@ -1086,11 +1303,16 @@ gldraw(Memtriparam *p)
 	m.vx = (m.clip.min.x + m.clip.max.x)/2 - m.v/2;
 	m.vy = (m.clip.min.y + m.clip.max.y)/2 - m.v/2;
 	m.fast = fastsrc(p);
+	if(es && !m.fast)
+		return 0;	/* GLES 2 has the sampler path alone */
 	m.repl = (src->flags&Frepl) != 0;
 	m.bx = p->sp.x - src->r.min.x;
 	m.by = p->sp.y - src->r.min.y;
 	m.tw = Dx(src->r);
 	m.th = Dy(src->r);
+	m.rot = es;
+	m.rw = Dx(gd->r);
+	m.rh = Dy(gd->r);
 	if(ngv < (p->n/3)*Maxgv){
 		ngv = (p->n/3)*Maxgv;
 		free(gv);
@@ -1114,7 +1336,8 @@ gldraw(Memtriparam *p)
 	salpha = 1;
 	if(!srcbind(p, &tr, &salpha))
 		return 0;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, salpha ? GL_ALPHA : GL_ONE);
+	if(!es)	/* GLES 2: the shader's noalpha */
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, salpha ? GL_ALPHA : GL_ONE);
 	if(m.fast){
 		k = (p->mode&Tsmooth) ? GL_LINEAR : GL_NEAREST;
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, k);
@@ -1127,7 +1350,8 @@ gldraw(Memtriparam *p)
 	if((fb = pairfbo(gd, gz)) == 0)
 		return 0;
 	glBindFramebuffer(GL_FRAMEBUFFER, fb);
-	glDrawBuffer(GL_COLOR_ATTACHMENT0);
+	if(!es)
+		glDrawBuffer(GL_COLOR_ATTACHMENT0);
 
 	pg = m.fast ? &progsampler : &progs[(src->flags&Frepl) != 0][(p->mode&Tsmooth) != 0];
 	glUseProgram(pg->p);
@@ -1138,9 +1362,19 @@ gldraw(Memtriparam *p)
 	glUniform4i(pg->sr, src->r.min.x, src->r.min.y, src->r.max.x, src->r.max.y);
 	glUniform4i(pg->tr, tr.min.x, tr.min.y, tr.max.x, tr.max.y);
 	glUniform1i(pg->zdisc, p->op == SoverD);
+	if(pg->noalpha >= 0)
+		glUniform1i(pg->noalpha, !salpha);
 
-	glViewport(m.vx, m.vy, m.v, m.v);
-	glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
+	if(m.rot){
+		Rectangle sc;
+
+		sc = rotrect(gd, r);
+		glViewport(m.rw - m.vx - m.v, m.rh - m.vy - m.v, m.v, m.v);
+		glScissor(sc.min.x, sc.min.y, Dx(r), Dy(r));
+	}else{
+		glViewport(m.vx, m.vy, m.v, m.v);
+		glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
+	}
 	setblend(p->op, alpha);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, alpha ? GL_TRUE : GL_FALSE);
 	if(zb != nil){
@@ -1150,13 +1384,14 @@ gldraw(Memtriparam *p)
 	}else
 		glDisable(GL_DEPTH_TEST);
 
-	glBindVertexArray(vao);
+	if(!es)	/* GLES 2: the attributes set once, no vertex array object */
+		glBindVertexArray(vao);
 	glBindBuffer(GL_ARRAY_BUFFER, vbo);
 	glBufferData(GL_ARRAY_BUFFER, n*sizeof gv[0], gv, GL_STREAM_DRAW);
 	glDrawArrays(GL_TRIANGLES, 0, n);
 	if((k = glGetError()) != GL_NO_ERROR){
 		fprint(2, "devdraw: gl error %#x: triangles by memdraw from now on\n", k);
-		on = 0;
+		on = gltest.on = 0;
 		return 0;
 	}
 	gpuwrote(gd, r);
@@ -1183,8 +1418,8 @@ hwcopy(Memdrawparam *par, Gimg *g)
 	dst = par->dst;
 	src = par->src;
 	m = Simplemask|Fullmask;
-	if((par->state&(m|Replsrc)) != m || src->data == dst->data)
-		return 0;
+	if(es || (par->state&(m|Replsrc)) != m || src->data == dst->data)
+		return 0;	/* GLES 2 has no glBlitFramebuffer */
 	if((gs = src->data->hw) == nil || gs->kind != -1 || !samelayout(gs, src))
 		return 0;
 	if(!pixfmt(dst->chan, &f, &t, &dalpha) || !pixfmt(src->chan, &f, &t, &salpha))
@@ -1220,6 +1455,119 @@ hwcopy(Memdrawparam *par, Gimg *g)
 }
 
 /*
+ * GLES 2 has no glClearTexSubImage: clears are glClear, scissored.
+ * The float that clears depth to given bits depends on how the driver
+ * converts it, so it is found by trying, on a 1×1 texture, and kept.
+ */
+typedef struct Zclr Zclr;
+struct Zclr
+{
+	int	kind;
+	u32int	bits;
+	float	f;
+};
+static Zclr	zclr[8];
+static int	nzclr;
+
+static float
+zclearf(int kind, u32int bits)
+{
+	static GLuint tex[2], fb[2];
+	Zclr *z;
+	double t;
+	float f, c;
+	u32int got;
+	ushort h;
+	int i, k;
+
+	for(z=zclr; z<zclr+nzclr; z++)
+		if(z->kind == kind && z->bits == bits)
+			return z->f;
+	t = kind == 0 ? bits/65535.0 : bits/16777215.0;
+	f = t;
+	if(fb[kind] == 0){
+		tex[kind] = kind == 0 ? newtex(GL_DEPTH_COMPONENT, 1, 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT)
+			: newtex(GL_DEPTH_STENCIL, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
+		glGenFramebuffers(1, &fb[kind]);
+		glBindFramebuffer(GL_FRAMEBUFFER, fb[kind]);
+		attachz(tex[kind], kind);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, fb[kind]);
+	glDisable(GL_SCISSOR_TEST);
+	glDepthMask(GL_TRUE);
+	glPixelStorei(GL_PACK_ALIGNMENT, 2);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	c = t;
+	for(i=0; i<9; i++){
+		/* f, then the floats next to it, out to 4 either side */
+		c = f;
+		for(k=0; k<(i+1)/2; k++)
+			c = nextafterf(c, i&1 ? 2.0f : -1.0f);
+		if(c < 0 || c > 1)
+			continue;
+		glClearDepthf(c);
+		glClear(GL_DEPTH_BUFFER_BIT);
+		if(kind == 0){
+			glReadPixels(0, 0, 1, 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, &h);
+			got = h;
+		}else{
+			glReadPixels(0, 0, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, &got);
+			got >>= 8;
+		}
+		if(got == bits)
+			break;
+	}
+	glEnable(GL_SCISSOR_TEST);
+	if(i == 9)
+		c = f;	/* none: the nearest */
+	z = &zclr[nzclr < nelem(zclr) ? nzclr++ : 0];
+	z->kind = kind;
+	z->bits = bits;
+	z->f = c;
+	return c;
+}
+
+/* GLES 2: r of g set to pixel value v, as memdraw lays it out */
+static void
+esclear(Gimg *g, Rectangle r, u32int v)
+{
+	Rectangle q;
+	uchar b[4];
+	int i;
+
+	q = rotrect(g, r);
+	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+	glScissor(q.min.x, q.min.y, Dx(q), Dy(q));
+	switch(g->kind){
+	case -1:
+		/* the bytes in memory, as the texture holds them (pixfmt, pixswap) */
+		for(i=0; i<4; i++)
+			b[i] = v >> 8*(pixswap(g->chan) ? 3-i : i);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		if(g->chan == ARGB32 || g->chan == XRGB32)	/* BGRA */
+			glClearColor(b[2]/255.0, b[1]/255.0, b[0]/255.0, b[3]/255.0);
+		else	/* RGBA */
+			glClearColor(b[0]/255.0, b[1]/255.0, b[2]/255.0, b[3]/255.0);
+		glClear(GL_COLOR_BUFFER_BIT);
+		break;
+	case 0:
+		glClearDepthf(zclearf(0, v & 0xFFFF));
+		glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+		glDepthMask(GL_TRUE);
+		glClear(GL_DEPTH_BUFFER_BIT);
+		break;
+	case 1:
+		glClearDepthf(zclearf(1, v >> 8));
+		glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+		glDepthMask(GL_TRUE);
+		glStencilMask(0xFF);
+		glClearStencil(v & 0xFF);
+		glClear(GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+		break;
+	}
+}
+
+/*
  * hwdraw: an opaque colour over an image on the GPU (memoptdraw's
  * memset of sdval) is a clear there, so the image need not come back
  * to the CPU. Fullsrc, so that x11's xdraw fills the X pixmap too.
@@ -1239,7 +1587,7 @@ hwdraw(Memdrawparam *par)
 	if(!on)
 		return 0;
 	g = dst->data->hw;
-	if(g == nil && par->src->data->hw != nil && !nowin && glcanbindwin() && glwinbuf(dst) != 0){
+	if(g == nil && par->src->data->hw != nil && !nowin && !es && glcanbindwin() && glwinbuf(dst) != 0){
 		/* a window's buffer, about to get a frame drawn on the GPU */
 		acq();
 		g = gimg(dst, -1);
@@ -1249,7 +1597,7 @@ hwdraw(Memdrawparam *par)
 		return 0;
 	if(hwcopy(par, g))
 		return 1;
-	if(cleartex == nil || g->win != nil)
+	if((cleartex == nil && !es) || g->win != nil)
 		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	m = Simplesrc|Fullsrc|Simplemask|Fullmask;
 	if((par->state&m) != m || (par->op != S && par->op != SoverD))
@@ -1262,7 +1610,10 @@ hwdraw(Memdrawparam *par)
 	else
 		gpuready(g);
 	v = par->sdval;
-	cleartex(g->tex, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, 0, Dx(r), Dy(r), 1, f, t, &v);
+	if(es)
+		esclear(g, r, v);
+	else
+		cleartex(g->tex, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, 0, Dx(r), Dy(r), 1, f, t, &v);
 	rel();
 	gpuwrote(g, r);
 	return 1;
@@ -1279,7 +1630,7 @@ hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 	int x, y;
 
 	USED(sp);
-	if(!on || cleartex == nil || (g = dst->data->hw) == nil || g->kind < 0 || !samelayout(g, dst))
+	if(!on || (cleartex == nil && !es) || (g = dst->data->hw) == nil || g->kind < 0 || !samelayout(g, dst))
 		return 0;
 	if(!(src->flags&Frepl) || Dx(src->r) != 1 || Dy(src->r) != 1 || src->data->hw != nil)
 		return 0;
@@ -1291,7 +1642,10 @@ hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 		gpuready(g);
 	x = r.min.x - g->r.min.x;
 	y = r.min.y - g->r.min.y;
-	switch(g->kind){
+	switch(es ? -1 : g->kind){
+	case -1:
+		esclear(g, r, v);
+		break;
 	case 0:
 		h = v;
 		cleartex(g->tex, 0, x, y, 0, Dx(r), Dy(r), 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, &h);
@@ -1500,7 +1854,7 @@ selftest(void)
 	memfillcolor(r1, 0);
 	drawboth(0, r1, zr, src, t1, nelem(t1), Zalways|Zwrite);
 	ncov = 0;
-	for(j=0; j<Nz && on; j++){
+	for(j=0; j<Nz && on && !(es && j == 2); j++){	/* GLES 2: no ZAUTO */
 		zg = mkimg(zchan[j], j == 1 ? 0xFF : 0xFF);
 		if(zg == nil){
 			on = 0;
@@ -1587,9 +1941,13 @@ selftest(void)
 		memfillcolor(g1, 0);
 		memfillcolor(g2, 0);
 		drawboth(1, g1, nil, src, bq, 6*Nbq, Tsmooth);
-		nosampler = 1;
-		drawboth(1, g2, nil, src, bq, 6*Nbq, Tsmooth);
-		nosampler = 0;
+		if(es)	/* no shader of its own: memdraw's, as exact */
+			drawboth(0, g2, nil, src, bq, 6*Nbq, Tsmooth);
+		else{
+			nosampler = 1;
+			drawboth(1, g2, nil, src, bq, 6*Nbq, Tsmooth);
+			nosampler = 0;
+		}
 		gltest.bilinear = 0;
 		for(y=0; y<Side; y++)
 		for(x=0; x<Side; x++){
@@ -1618,15 +1976,31 @@ selftest(void)
 /*
  * Make the context and run the start-up test, once. $devdrawgl:
  * unset, GL draws where it is a GPU's (a renderer in software, such as
- * Mesa's llvmpipe, measured slower than memdraw); on or 1, wherever
- * there is GL; v, the same, reporting the test on stderr; 0 or off,
- * memdraw draws every triangle.
+ * Mesa's llvmpipe, measured slower than memdraw) with GL, not GLES 2
+ * (the Raspberry Pi 3's VC4 reads back at 65 MB/s and cannot draw in
+ * a window's buffer, images being turned: teapot3d under Xvfb took 69
+ * ms a frame, memdraw 54); on or 1, wherever there is GL or GLES 2; v,
+ * the same, reporting the test on stderr; 0 or off, memdraw draws
+ * every triangle.
  */
 static int
 software(char *r)
 {
 	return strstr(r, "llvmpipe") != nil || strstr(r, "softpipe") != nil
 		|| strstr(r, "swrast") != nil || strstr(r, "Software") != nil;
+}
+
+/* the space-separated list s (GLES 2's extensions) has e */
+static int
+hasext(char *s, char *e)
+{
+	int n;
+
+	n = strlen(e);
+	for(; s != nil && (s = strstr(s, e)) != nil; s += n)
+		if(s[n] == ' ' || s[n] == '\0')
+			return 1;
+	return 0;
 }
 
 /* GL version maj.min is at least M.m, or has extension ext */
@@ -1666,48 +2040,79 @@ glinit(void)
 	ctxdepth = 1;
 	snprint(gltest.renderer, sizeof gltest.renderer, "%s, %s",
 		(char*)glGetString(GL_RENDERER), (char*)glGetString(GL_VERSION));
-	if(s == nil && software(gltest.renderer)){
+	if(s == nil && (software(gltest.renderer) || glctxes)){
 		rel();
 		return 0;
 	}
-	glGetIntegerv(GL_MAJOR_VERSION, &maj);
-	glGetIntegerv(GL_MINOR_VERSION, &min);
-	/* GL 3.1 will do with what later versions made core */
-	cc = hasgl(maj, min, 4, 5, "GL_ARB_clip_control") && glclipcontrol != nil;
-	if(!cc || !hasgl(maj, min, 3, 2, "GL_ARB_depth_clamp") || !hasgl(maj, min, 3, 3, "GL_ARB_texture_swizzle")){
-		if(verbose)
-			fprint(2, "devdraw: gl: %s: no %s\n", gltest.renderer,
-				!cc ? "glClipControl" : "depth clamp or texture swizzle");
-		rel();
-		return 0;
+	es = glctxes;
+	if(es){
+		static char *need[] = {
+			"GL_OES_depth_texture", "GL_OES_packed_depth_stencil",
+			"GL_EXT_texture_format_BGRA8888", "GL_EXT_read_format_bgra",
+			"GL_EXT_unpack_subimage", "GL_NV_pack_subimage", "GL_OES_texture_npot",
+			"GL_NV_read_depth", "GL_NV_read_depth_stencil",
+		};
+		char *ext;
+
+		ext = (char*)glGetString(GL_EXTENSIONS);
+		for(i=0; i<nelem(need) && hasext(ext, need[i]); i++)
+			;
+		if(i == nelem(need) && !hasext(ext, "GL_OES_texture_border_clamp") && !hasext(ext, "GL_EXT_texture_border_clamp"))
+			need[--i] = "texture border clamp";
+		if(i < nelem(need)){
+			if(verbose)
+				fprint(2, "devdraw: gl: %s: no %s\n", gltest.renderer, need[i]);
+			rel();
+			return 0;
+		}
+	}else{
+		glGetIntegerv(GL_MAJOR_VERSION, &maj);
+		glGetIntegerv(GL_MINOR_VERSION, &min);
+		/* GL 3.1 will do with what later versions made core */
+		cc = hasgl(maj, min, 4, 5, "GL_ARB_clip_control") && glclipcontrol != nil;
+		if(!cc || !hasgl(maj, min, 3, 2, "GL_ARB_depth_clamp") || !hasgl(maj, min, 3, 3, "GL_ARB_texture_swizzle")){
+			if(verbose)
+				fprint(2, "devdraw: gl: %s: no %s\n", gltest.renderer,
+					!cc ? "glClipControl" : "depth clamp or texture swizzle");
+			rel();
+			return 0;
+		}
+		if(hasgl(maj, min, 4, 4, "GL_ARB_clear_texture"))
+			cleartex = glproc("glClearTexSubImage");
 	}
-	if(hasgl(maj, min, 4, 4, "GL_ARB_clear_texture"))
-		cleartex = glproc("glClearTexSubImage");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxtex);
 	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, vp);
 	for(vmax=Vmax; vmax > vp[0] || vmax > vp[1]; vmax /= 2)
 		;
 
-	for(i=0; i<5; i++)
+	for(i=es ? 4 : 0; i<5; i++)
 		if(!(i < 4 ? mkprog(&progs[i>>1][i&1], i>>1, i&1, 0) : mkprog(&progsampler, 0, 0, 1))){
 			fprint(2, "devdraw: gl: shaders do not link\n");
 			rel();
 			return 0;
 		}
 
-	glGenVertexArrays(1, &vao);
-	glBindVertexArray(vao);
+	if(!es){
+		glGenVertexArrays(1, &vao);
+		glBindVertexArray(vao);
+	}
 	glGenBuffers(1, &vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, vbo);
 	glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Gv), (void*)offsetof(Gv, pos));
 	glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Gv), (void*)offsetof(Gv, c));
 	glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Gv), (void*)offsetof(Gv, uv));
-	glVertexAttribIPointer(3, 2, GL_INT, sizeof(Gv), (void*)offsetof(Gv, base));
+	if(es)
+		glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Gv), (void*)offsetof(Gv, fbase));
+	else
+		glVertexAttribIPointer(3, 2, GL_INT, sizeof(Gv), (void*)offsetof(Gv, base));
 	for(i=0; i<4; i++)
 		glEnableVertexAttribArray(i);
 
-	glclipcontrol(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-	glEnable(GL_DEPTH_CLAMP);
+	if(!es){
+		/* GLES 2: z in -1..1 (emit), within the near and far planes */
+		glclipcontrol(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+		glEnable(GL_DEPTH_CLAMP);
+	}
 	glEnable(GL_SCISSOR_TEST);
 	glDisable(GL_DITHER);
 	glDisable(GL_CULL_FACE);
@@ -1723,6 +2128,7 @@ glinit(void)
 	if(gltest.coverage == 0)
 		on = 0;
 	gltest.on = on;
+	gltest.es = es;
 	if(verbose){
 		char buf[512], *p, *e;
 

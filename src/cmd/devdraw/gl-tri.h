@@ -10,6 +10,7 @@ int	glctxinit(char *err, int nerr);	/* 1 if a context was made */
 void	glctxacquire(void);	/* current on the calling thread */
 void	glctxrelease(void);
 extern void	(*glclipcontrol)(GLenum, GLenum);
+extern int	glctxes;	/* the context is GLES 2, not GL */
 void*	glproc(char*);	/* a GL function, or nil */
 
 /* window system */
@@ -31,6 +32,7 @@ struct Gltest
 {
 	char	renderer[128];
 	int	on;	/* hwtriangles draws through GL */
+	int	es;	/* GLES 2: the sampler path alone, no ZAUTO; the rest is memdraw's */
 	int	coverage;	/* 2 exact as memdraw, 1 exactly one on shared edges, 0 neither */
 	char	*tier[3];	/* Z16, Z24X8, ZAUTO: "gold", "silver", "bronze", "iron" */
 	double	worst[3];	/* worst error / silver bound */

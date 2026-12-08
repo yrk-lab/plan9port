@@ -11,10 +11,11 @@
 /*
  * The GL context of gl-tri.c on Linux: EGL with no surface (Mesa's
  * surfaceless platform, or the default display), GL 4.5 core, 3.3
- * core, or 3.1 (the Raspberry Pi 5's V3D); gl-tri.c checks the
- * extensions it needs. It draws into its own framebuffer objects, so
- * the context needs no window. $devdrawglctx, a version such as 3.1,
- * asks for that one alone (for testing).
+ * core, or 3.1 (the Raspberry Pi 5's V3D), else GLES 2 (glctxes: the
+ * Raspberry Pi 3's VC4); gl-tri.c checks the extensions it needs. It
+ * draws into its own framebuffer objects, so the context needs no
+ * window. $devdrawglctx, a version such as 3.1, or es2, asks for that
+ * one alone (for testing).
  *
  * With an X display (glwindisplay) whose EGL can make images of
  * pixmaps (EGL_KHR_image_pixmap, DRI3), the context is made on it
@@ -23,6 +24,7 @@
  */
 
 void	(*glclipcontrol)(GLenum, GLenum);
+int	glctxes;
 
 static EGLDisplay	dpy;
 static EGLContext	ctx;
@@ -93,17 +95,26 @@ glctxinit(char *err, int nerr)
 		snprint(err, nerr, "no OpenGL in EGL");
 		return 0;
 	}
-	if((s = getenv("devdrawglctx")) != nil && (p = strchr(s, '.')) != nil)
+	ctx = EGL_NO_CONTEXT;
+	s = getenv("devdrawglctx");
+	if(s != nil && (p = strchr(s, '.')) != nil)
 		ctx = mkctx(atoi(s), atoi(p+1));
-	else{
+	else if(s == nil){
 		ctx = mkctx(4, 5);
 		if(ctx == EGL_NO_CONTEXT)
 			ctx = mkctx(3, 3);
 		if(ctx == EGL_NO_CONTEXT)
 			ctx = mkctx(3, 1);
 	}
+	if(ctx == EGL_NO_CONTEXT && (s == nil || strcmp(s, "es2") == 0) && eglBindAPI(EGL_OPENGL_ES_API)){
+		/* GLES 2 with the extensions gl-tri.c checks for (the Raspberry Pi 3's VC4) */
+		EGLint a[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+
+		ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
+		glctxes = ctx != EGL_NO_CONTEXT;
+	}
 	if(ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)){
-		snprint(err, nerr, "no OpenGL 3.1 or later context");
+		snprint(err, nerr, "no OpenGL 3.1 or later or GLES 2 context");
 		return 0;
 	}
 	glclipcontrol = (void(*)(GLenum, GLenum))eglGetProcAddress("glClipControl");
