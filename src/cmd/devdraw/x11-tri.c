@@ -140,6 +140,8 @@ memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 void
 tridone(Memimage *dst, Rectangle r)
 {
-	if(onx(dst) && rectclip(&r, dst->r))
+	if(onx(dst) && rectclip(&r, dst->r)){
+		memsync(dst, r, Mread);	/* drawn on the GPU */
 		_xputxdata(dst, r);
+	}
 }

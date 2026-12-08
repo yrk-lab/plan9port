@@ -7,12 +7,21 @@
 #include "gl-tri.h"
 
 /*
- * Triangles ('T') through OpenGL, M4 step 1: render offscreen and
- * read back. Each call uploads the area being drawn of dst and of the
- * depth buffer, and the texels src can give, draws into a framebuffer
- * object of the area's size, and reads the result back into the
- * Memimages, so memdraw and the window system's flush (tridone) see
- * the pixels as if memdraw had drawn them.
+ * Triangles ('T') through OpenGL, M4 step 2: images stay on the GPU.
+ *
+ * An image drawn by 'T' (dst), its depth buffer, and the images it
+ * samples (src) get a texture of their own, which outlives the call:
+ * a Gimg, hung on the image's Memdata (hw). Each keeps two dirty
+ * rectangles: pixels the CPU changed since the texture was last
+ * loaded (cpudirty), and pixels the GPU changed since they were last
+ * read back (gpudirty). memdraw calls memsync (libmemdraw) before it
+ * touches pixels; glsync then reads back what the GPU changed, and
+ * marks what the CPU is about to change. Before the GPU uses a
+ * texture, what the CPU changed is loaded. Fills of a whole image
+ * (draw with a plain colour, hwdraw) and depth clears (hwbufcopy) are
+ * done on the GPU, so a frame drawn offscreen crosses to the CPU once,
+ * when it is copied to the window. An image the window system shows
+ * (tridone) is read back after each 'T', as in step 1.
  *
  * The mapping is the hosted one of the spec (§7.1, Q39): the vertex
  * shader passes through clip-space positions (x·w, y·w, z·w, w), w =
@@ -29,12 +38,16 @@
  *
  * Depth: Z16 in DEPTH_COMPONENT16, Z24X8 in DEPTH24_STENCIL8, the
  * same bits as memdraw's (x as stencil), ZAUTO in DEPTH_COMPONENT32F
- * (§2.2, Q38). The start-up test (glinit) measures the tier of each
- * (§5.5, Q41) and checks coverage on shared edges.
+ * (§2.2, Q38), with the floats last exchanged with the CPU kept, so
+ * that a read back changes only the depths the GPU changed. The
+ * start-up test (glinit) measures the tier of each (§5.5, Q41) and
+ * checks coverage on shared edges.
  *
  * Refused, so memdraw draws: dst not one of the 32-bit formats with
- * 8-bit channels, src sharing dst's pixels, an area larger than the
- * GPU's textures, or GL not working.
+ * 8-bit channels, src sharing dst's pixels, an image larger than the
+ * GPU's textures, a depth buffer not aligned with dst's texture, or GL
+ * not working. A src in another format is converted by memdraw and
+ * loaded for the call.
  */
 
 extern int memtriexact;	/* libmemdraw/tri.c */
@@ -56,11 +69,58 @@ struct Gv
 	int	base[2];	/* whole texels of the triangle's first vertex */
 };
 
+typedef struct Gimg Gimg;
+struct Gimg
+{
+	Memdata	*md;
+	Rectangle	r;	/* the texture's pixels, as the first image that used it */
+	u32int	chan;
+	int	width;	/* of the image, words */
+	uchar	*addr;	/* byteaddr of r.min */
+	int	kind;	/* -1 colour, else the depth format, 0 to Nz-1 */
+	GLuint	tex, fbo;	/* fbo: tex alone, to clear and read back */
+	Rectangle	cpudirty, gpudirty;
+	float	*shadow;	/* ZAUTO: the depths the CPU and GPU agree on */
+	Gimg	*next;
+};
+
+typedef struct Pair Pair;
+struct Pair
+{
+	Gimg	*c, *z;
+	GLuint	fbo;
+};
+
+enum
+{
+	Npair	= 16,
+};
+
 static int	inited, on;
 static GLuint	prog, vao, vbo;
-static GLuint	ctex, ztex[Nz], fbo[Nz+1], stex;
-static int	cw, ch, sw, sh;	/* allocated sizes */
+static GLuint	stex;
+static int	sw, sh;	/* allocated size of stex */
 static int	maxtex, vmax;
+static Gimg	*gimgs;
+static int	ctxdepth;
+static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
+
+/* the context current, nested: memsync may come while it is */
+static void
+acq(void)
+{
+	if(ctxdepth++ == 0)
+		glctxacquire();
+}
+
+static void
+rel(void)
+{
+	if(--ctxdepth == 0)
+		glctxrelease();
+}
+static Pair	pairs[Npair];
+static int	npair;
 static GLint	usp, uclip, usr, utr, urepl, usmooth, uzdisc, utex;
 static Gv	*gv;
 static int	ngv;
@@ -193,48 +253,311 @@ roundup(int n)
 	return (n + 255) & ~255;
 }
 
-/* colour and depth targets of at least w×h */
-static int
-targets(int w, int h)
+static Rectangle
+runion(Rectangle a, Rectangle b)
 {
+	if(Dx(a) <= 0 || Dy(a) <= 0)
+		return b;
+	if(Dx(b) <= 0 || Dy(b) <= 0)
+		return a;
+	combinerect(&a, b);
+	return a;
+}
+
+static int
+rempty(Rectangle r)
+{
+	return Dx(r) <= 0 || Dy(r) <= 0;
+}
+
+/* m's pixels are laid out as g's: the same data seen through the same rectangle */
+static int
+samelayout(Gimg *g, Memimage *m)
+{
+	return m->chan == g->chan && m->width == g->width && rectinrect(m->r, g->r)
+		&& byteaddr(m, g->r.min) == g->addr;
+}
+
+static Gimg*
+gimg(Memimage *m, int kind)
+{
+	Gimg *g;
+	GLenum f = 0, t = 0;
+	int a;
+
+	g = m->data->hw;
+	if(g != nil)
+		return samelayout(g, m) ? g : nil;
+	if(Dx(m->r) > maxtex || Dy(m->r) > maxtex)
+		return nil;
+	if(kind < 0 && !pixfmt(m->chan, &f, &t, &a))
+		return nil;
+	g = mallocz(sizeof *g, 1);
+	if(g == nil)
+		return nil;
+	g->md = m->data;
+	g->r = m->r;
+	g->chan = m->chan;
+	g->width = m->width;
+	g->addr = byteaddr(m, m->r.min);
+	g->kind = kind;
+	switch(kind){
+	case -1:
+		g->tex = newtex(GL_RGBA8, Dx(m->r), Dy(m->r), GL_RGBA, GL_UNSIGNED_BYTE);
+		break;
+	case 0:
+		g->tex = newtex(GL_DEPTH_COMPONENT16, Dx(m->r), Dy(m->r), GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT);
+		break;
+	case 1:
+		g->tex = newtex(GL_DEPTH24_STENCIL8, Dx(m->r), Dy(m->r), GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
+		break;
+	case 2:
+		g->tex = newtex(GL_DEPTH_COMPONENT32F, Dx(m->r), Dy(m->r), GL_DEPTH_COMPONENT, GL_FLOAT);
+		g->shadow = malloc(Dx(m->r)*Dy(m->r)*sizeof(float));
+		if(g->shadow == nil){
+			glDeleteTextures(1, &g->tex);
+			free(g);
+			return nil;
+		}
+		break;
+	}
+	glGenFramebuffers(1, &g->fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+	if(kind < 0)
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->tex, 0);
+	else{
+		glFramebufferTexture2D(GL_FRAMEBUFFER, kind == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+			GL_TEXTURE_2D, g->tex, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+	}
+	if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
+		fprint(2, "devdraw: gl: framebuffer of %R incomplete\n", m->r);
+		glDeleteFramebuffers(1, &g->fbo);
+		glDeleteTextures(1, &g->tex);
+		free(g->shadow);
+		free(g);
+		return nil;
+	}
+	g->cpudirty = g->r;	/* nothing loaded yet */
+	g->next = gimgs;
+	gimgs = g;
+	m->data->hw = g;
+	return g;
+}
+
+static uchar*
+gaddr(Gimg *g, Point p)
+{
+	return g->addr + (p.y - g->r.min.y)*g->width*sizeof(u32int)
+		+ (p.x - g->r.min.x)*(g->kind == 0 ? 2 : 4);
+}
+
+/* load r of the CPU's pixels into g's texture */
+static void
+load(Gimg *g, Rectangle r)
+{
+	GLenum f = 0, t = 0;
+	float *fp;
+	u32int *zp;
+	int a, x, y, w;
+
+	if(!rectclip(&r, g->r))
+		return;
+	glBindTexture(GL_TEXTURE_2D, g->tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, g->kind == 0 ? 2 : 4);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, g->kind == 0 ? 2*g->width : g->width);
+	x = r.min.x - g->r.min.x;
+	y = r.min.y - g->r.min.y;
+	switch(g->kind){
+	case -1:
+		pixfmt(g->chan, &f, &t, &a);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, Dx(r), Dy(r), f, t, gaddr(g, r.min));
+		break;
+	case 0:
+		glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, Dx(r), Dy(r), GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, gaddr(g, r.min));
+		break;
+	case 1:
+		glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, Dx(r), Dy(r), GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, gaddr(g, r.min));
+		break;
+	case 2:
+		w = Dx(g->r);
+		for(y=r.min.y; y<r.max.y; y++){
+			zp = (u32int*)gaddr(g, Pt(r.min.x, y));
+			fp = g->shadow + (y - g->r.min.y)*w + (r.min.x - g->r.min.x);
+			for(x=0; x<Dx(r); x++)
+				fp[x] = zp[x] * (1.0/4294967296.0);
+		}
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, w);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, Dx(r), Dy(r),
+			GL_DEPTH_COMPONENT, GL_FLOAT, g->shadow + (r.min.y - g->r.min.y)*w + (r.min.x - g->r.min.x));
+		break;
+	}
+}
+
+/* read r of g's texture back into the CPU's pixels */
+static void
+readback(Gimg *g, Rectangle r)
+{
+	GLenum f = 0, t = 0;
+	float *fp, *sp;
+	u32int *zp;
+	double d;
+	int a, x, y, w;
+
+	if(!rectclip(&r, g->r))
+		return;
+	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+	glPixelStorei(GL_PACK_ALIGNMENT, g->kind == 0 ? 2 : 4);
+	glPixelStorei(GL_PACK_ROW_LENGTH, g->kind == 0 ? 2*g->width : g->width);
+	x = r.min.x - g->r.min.x;
+	y = r.min.y - g->r.min.y;
+	switch(g->kind){
+	case -1:
+		pixfmt(g->chan, &f, &t, &a);
+		glReadPixels(x, y, Dx(r), Dy(r), f, t, gaddr(g, r.min));
+		break;
+	case 0:
+		glReadPixels(x, y, Dx(r), Dy(r), GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, gaddr(g, r.min));
+		break;
+	case 1:
+		glReadPixels(x, y, Dx(r), Dy(r), GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, gaddr(g, r.min));
+		break;
+	case 2:
+		/* only depths that changed: float keeps 24 of the 32 bits */
+		w = Dx(r);
+		if(nzf < w*Dy(r)){
+			free(zf);
+			nzf = w*Dy(r);
+			zf = malloc(nzf*sizeof zf[0]);
+			if(zf == nil){
+				nzf = 0;
+				return;
+			}
+		}
+		glPixelStorei(GL_PACK_ROW_LENGTH, w);
+		glReadPixels(x, y, w, Dy(r), GL_DEPTH_COMPONENT, GL_FLOAT, zf);
+		fp = zf;
+		for(y=r.min.y; y<r.max.y; y++){
+			zp = (u32int*)gaddr(g, Pt(r.min.x, y));
+			sp = g->shadow + (y - g->r.min.y)*Dx(g->r) + (r.min.x - g->r.min.x);
+			for(x=0; x<w; x++, fp++){
+				if(*fp == sp[x])
+					continue;
+				sp[x] = *fp;
+				d = *fp * 4294967296.0;
+				zp[x] = d >= 4294967295.0 ? 0xFFFFFFFF : d <= 0 ? 0 : (u32int)d;
+			}
+		}
+		break;
+	}
+}
+
+/* the texture up to date, for the GPU */
+static void
+gpuready(Gimg *g)
+{
+	if(!rempty(g->cpudirty)){
+		load(g, g->cpudirty);
+		g->cpudirty = Rect(0, 0, 0, 0);
+	}
+}
+
+/* the GPU changed r of g */
+static void
+gpuwrote(Gimg *g, Rectangle r)
+{
+	g->gpudirty = runion(g->gpudirty, r);
+}
+
+/*
+ * memsynchook: memdraw is about to read, change or overwrite r of m.
+ * Called with the context released.
+ */
+static void
+glsync(Memimage *m, Rectangle r, int mode)
+{
+	Gimg *g;
+
+	g = m->data->hw;
+	if(!samelayout(g, m) || !rectclip(&r, g->r))
+		r = g->r;	/* another view of the pixels: all of them */
+	if(!rempty(g->gpudirty)){
+		if(mode != Mover || !rectinrect(g->gpudirty, r)){
+			acq();
+			readback(g, g->gpudirty);
+			rel();
+		}
+		g->gpudirty = Rect(0, 0, 0, 0);
+	}
+	if(mode != Mread)
+		g->cpudirty = runion(g->cpudirty, r);
+}
+
+static void
+dropgimg(Gimg *g)
+{
+	Gimg **l;
 	int i;
 
-	if(w <= cw && h <= ch)
-		return 1;
-	if(w < cw)
-		w = cw;
-	if(h < ch)
-		h = ch;
-	w = roundup(w);
-	h = roundup(h);
-	if(w > maxtex)
-		w = maxtex;
-	if(h > maxtex)
-		h = maxtex;
-	if(ctex){
-		glDeleteTextures(1, &ctex);
-		glDeleteTextures(Nz, ztex);
-		glDeleteFramebuffers(Nz+1, fbo);
+	for(i=0; i<npair; ){
+		if(pairs[i].c == g || pairs[i].z == g){
+			glDeleteFramebuffers(1, &pairs[i].fbo);
+			pairs[i] = pairs[--npair];
+		}else
+			i++;
 	}
-	ctex = newtex(GL_RGBA8, w, h, GL_RGBA, GL_UNSIGNED_BYTE);
-	ztex[0] = newtex(GL_DEPTH_COMPONENT16, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT);
-	ztex[1] = newtex(GL_DEPTH24_STENCIL8, w, h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
-	ztex[2] = newtex(GL_DEPTH_COMPONENT32F, w, h, GL_DEPTH_COMPONENT, GL_FLOAT);
-	glGenFramebuffers(Nz+1, fbo);
-	for(i=0; i<=Nz; i++){
-		glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctex, 0);
-		if(i > 0)
-			glFramebufferTexture2D(GL_FRAMEBUFFER, i == 2 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
-				GL_TEXTURE_2D, ztex[i-1], 0);
-		if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
-			fprint(2, "devdraw: gl: framebuffer %d incomplete\n", i);
-			return 0;
+	glDeleteFramebuffers(1, &g->fbo);
+	glDeleteTextures(1, &g->tex);
+	for(l=&gimgs; *l!=nil; l=&(*l)->next)
+		if(*l == g){
+			*l = g->next;
+			break;
 		}
+	free(g->shadow);
+	free(g);
+}
+
+/* memfreehook: the pixels are going */
+static void
+glfree(Memdata *md)
+{
+	acq();
+	dropgimg(md->hw);
+	rel();
+	md->hw = nil;
+}
+
+/* the framebuffer of colour c and depth z (or none) */
+static GLuint
+pairfbo(Gimg *c, Gimg *z)
+{
+	Pair *p;
+	int i;
+
+	for(i=0; i<npair; i++)
+		if(pairs[i].c == c && pairs[i].z == z)
+			return pairs[i].fbo;
+	if(z == nil)
+		return c->fbo;
+	if(npair == Npair){
+		glDeleteFramebuffers(1, &pairs[0].fbo);
+		pairs[0] = pairs[--npair];
 	}
-	cw = w;
-	ch = h;
-	return 1;
+	p = &pairs[npair];
+	p->c = c;
+	p->z = z;
+	glGenFramebuffers(1, &p->fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, p->fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->tex, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, z->kind == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+		GL_TEXTURE_2D, z->tex, 0);
+	if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
+		glDeleteFramebuffers(1, &p->fbo);
+		return 0;
+	}
+	npair++;
+	return p->fbo;
 }
 
 /*
@@ -245,8 +568,8 @@ targets(int w, int h)
 typedef struct Map Map;
 struct Map
 {
-	vlong	ox, oy;	/* the area's origin, 28.4 */
-	int	w, h;
+	vlong	ox, oy;	/* the texture's origin, 28.4 */
+	Rectangle	clip;	/* the area and a pixel round it, from the origin */
 	int	vx, vy, v;	/* viewport */
 };
 
@@ -257,7 +580,7 @@ emit(Map *m, Gv *g, long double x, long double y, long double z, long double c[4
 	double w, nx, ny;
 	int i;
 
-	/* x, y: 28.4 from the area's origin; q in (0, 1], the triangle's largest is 1 */
+	/* x, y: 28.4 from the texture's origin; q in (0, 1], the triangle's largest is 1 */
 	w = 1/(double)q;
 	nx = ((double)x/16 - m->vx)*2/m->v - 1;
 	ny = ((double)y/16 - m->vy)*2/m->v - 1;
@@ -366,10 +689,10 @@ tri(Map *m, Vertex *v, u32int mode, Gv *g)
 		a[i].x = x[i];
 		a[i].y = y[i];
 	}
-	n = cliphalf(a, 3, b, 0, -16, 0);
-	n = cliphalf(b, n, a, 0, 16*(m->w+1), 1);
-	n = cliphalf(a, n, b, 1, -16, 0);
-	n = cliphalf(b, n, a, 1, 16*(m->h+1), 1);
+	n = cliphalf(a, 3, b, 0, 16*m->clip.min.x, 0);
+	n = cliphalf(b, n, a, 0, 16*m->clip.max.x, 1);
+	n = cliphalf(a, n, b, 1, 16*m->clip.min.y, 0);
+	n = cliphalf(b, n, a, 1, 16*m->clip.max.y, 1);
 	if(n < 3)
 		return 0;
 	A = o;
@@ -450,23 +773,29 @@ static GLenum zfunc[8] = {
 };
 
 /*
- * The texels of src that the call can read, uploaded to stex: all of
- * src->r if replicated, else src->r ∩ clipr near the u, v of the
- * vertices (u, v inside a triangle lie between its vertices', and
- * bilinear reaches a texel further). Formats GL cannot take are
- * converted by memdraw.
+ * The texture to sample src from, bound: src's own if GL takes its
+ * format, else the texels the call can read, converted by memdraw:
+ * all of src->r if replicated, else src->r ∩ clipr near the u, v of
+ * the vertices (u, v inside a triangle lie between its vertices', and
+ * bilinear reaches a texel further).
  */
 static int
-srcupload(Memtriparam *p, Rectangle *tr, int *alpha)
+srcbind(Memtriparam *p, Rectangle *tr, int *alpha)
 {
 	Memimage *s, *tmp;
 	Rectangle r, sc;
 	vlong u0, u1, v0, v1;
-	GLenum f, t;
+	GLenum f = 0, t = 0;
+	Gimg *g;
 	int i;
 
-	f = t = 0;
 	s = p->src;
+	if(pixfmt(s->chan, &f, &t, alpha) && (g = gimg(s, -1)) != nil){
+		gpuready(g);
+		glBindTexture(GL_TEXTURE_2D, g->tex);
+		*tr = g->r;
+		return 1;
+	}
 	if(s->flags&Frepl)
 		r = s->r;
 	else{
@@ -496,28 +825,23 @@ srcupload(Memtriparam *p, Rectangle *tr, int *alpha)
 		stex = newtex(GL_RGBA8, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE);
 	}
 	glBindTexture(GL_TEXTURE_2D, stex);
-	if(Dx(r) == 0 || Dy(r) == 0){
-		*alpha = 1;
+	*alpha = 1;
+	if(Dx(r) == 0 || Dy(r) == 0)
 		return 1;
-	}
-	tmp = nil;
-	if(!pixfmt(s->chan, &f, &t, alpha)){
-		tmp = allocmemimage(r, ARGB32);
-		if(tmp == nil)
-			return 0;
-		/* all of r, even outside clipr: a replicated src wraps into r */
-		sc = s->clipr;
-		s->clipr = s->r;
-		memimagedraw(tmp, r, s, r.min, memopaque, ZP, S);
-		s->clipr = sc;
-		s = tmp;
-		pixfmt(s->chan, &f, &t, alpha);
-	}
+	tmp = allocmemimage(r, ARGB32);
+	if(tmp == nil)
+		return 0;
+	/* all of r, even outside clipr: a replicated src wraps into r */
+	sc = s->clipr;
+	s->clipr = s->r;
+	memimagedraw(tmp, r, s, r.min, memopaque, ZP, S);
+	s->clipr = sc;
+	pixfmt(tmp->chan, &f, &t, alpha);
+	glBindTexture(GL_TEXTURE_2D, stex);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, s->width);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Dx(r), Dy(r), f, t, byteaddr(s, r.min));
-	if(tmp != nil)
-		freememimage(tmp);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, tmp->width);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Dx(r), Dy(r), f, t, byteaddr(tmp, r.min));
+	freememimage(tmp);
 	return 1;
 }
 
@@ -525,38 +849,44 @@ static int
 gldraw(Memtriparam *p)
 {
 	Memimage *dst, *zb, *src;
-	Rectangle r, rz, tr;
+	Rectangle r, tr;
+	Gimg *gd, *gz;
+	GLuint fb;
 	Map m;
-	GLenum f, t;
-	int i, k, n, w, h, alpha, salpha, zi, x, y;
-	u32int *zp;
-	float *fp;
-	double d;
+	GLenum f = 0, t = 0;
+	int i, k, n, alpha, salpha, zi;
 
 	dst = p->dst;
 	zb = p->zbuf;
 	src = p->src;
 	r = p->r;
-	w = Dx(r);
-	h = Dy(r);
 	if(!pixfmt(dst->chan, &f, &t, &alpha))
 		return 0;
 	if(src->data == dst->data)
 		return 0;	/* read while drawn: memdraw's order */
-	if(w > maxtex || h > maxtex)
-		return 0;
 	zi = -1;
 	if(zb != nil && (zi = zindex(zb->chan)) < 0)
 		return 0;
+	if((gd = gimg(dst, -1)) == nil)
+		return 0;
+	gz = nil;
+	if(zb != nil){
+		/* the depth of dst's texel (x, y) must be the depth texture's (x, y) */
+		if((gz = gimg(zb, zi)) == nil)
+			return 0;
+		if(!eqpt(subpt(gd->r.min, dst->r.min), subpt(gz->r.min, zb->r.min)))
+			return 0;
+		if(!rectinrect(rectaddpt(r, subpt(zb->r.min, dst->r.min)), gz->r))
+			return 0;
+	}
 
-	/* vertices, culled and clipped */
-	m.ox = 16*(vlong)r.min.x;
-	m.oy = 16*(vlong)r.min.y;
-	m.w = w;
-	m.h = h;
+	/* vertices, culled and clipped, from the texture's origin */
+	m.ox = 16*(vlong)gd->r.min.x;
+	m.oy = 16*(vlong)gd->r.min.y;
+	m.clip = insetrect(rectsubpt(r, gd->r.min), -1);
 	m.v = vmax;
-	m.vx = w/2 - m.v/2;
-	m.vy = h/2 - m.v/2;
+	m.vx = (m.clip.min.x + m.clip.max.x)/2 - m.v/2;
+	m.vy = (m.clip.min.y + m.clip.max.y)/2 - m.v/2;
 	if(ngv < (p->n/3)*Maxgv){
 		ngv = (p->n/3)*Maxgv;
 		free(gv);
@@ -572,56 +902,19 @@ gldraw(Memtriparam *p)
 	if(n == 0)
 		return 1;	/* nothing to draw */
 
-	if(!targets(w, h))
-		return 0;
-	glBindFramebuffer(GL_FRAMEBUFFER, fbo[zi+1]);
-
-	/* the area of dst and of the depth buffer */
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, dst->width);
-	glBindTexture(GL_TEXTURE_2D, ctex);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, f, t, byteaddr(dst, r.min));
-	rz = r;
-	if(zb != nil){
-		rz = rectaddpt(r, subpt(zb->r.min, dst->r.min));
-		glBindTexture(GL_TEXTURE_2D, ztex[zi]);
-		switch(zi){
-		case 0:
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-			glPixelStorei(GL_UNPACK_ROW_LENGTH, zb->width*2);
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, byteaddr(zb, rz.min));
-			break;
-		case 1:
-			glPixelStorei(GL_UNPACK_ROW_LENGTH, zb->width);
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, byteaddr(zb, rz.min));
-			break;
-		case 2:
-			if(nzf < 2*w*h){
-				nzf = 2*w*h;
-				free(zf);
-				zf = malloc(nzf*sizeof zf[0]);
-				if(zf == nil){
-					nzf = 0;
-					return 0;
-				}
-			}
-			fp = zf;
-			for(y=rz.min.y; y<rz.max.y; y++){
-				zp = (u32int*)byteaddr(zb, Pt(rz.min.x, y));
-				for(x=0; x<w; x++)
-					*fp++ = zp[x] * (1.0/4294967296.0);
-			}
-			glPixelStorei(GL_UNPACK_ROW_LENGTH, w);
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, zf);
-			break;
-		}
-	}
-
 	glActiveTexture(GL_TEXTURE0);
+	/* before src is bound: loading binds the texture loaded */
+	gpuready(gd);
+	if(gz != nil)
+		gpuready(gz);
 	salpha = 1;
-	if(!srcupload(p, &tr, &salpha))
+	if(!srcbind(p, &tr, &salpha))
 		return 0;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, salpha ? GL_ALPHA : GL_ONE);
+	if((fb = pairfbo(gd, gz)) == 0)
+		return 0;
+	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 
 	glUseProgram(prog);
 	glUniform1i(utex, 0);
@@ -634,7 +927,7 @@ gldraw(Memtriparam *p)
 	glUniform1i(uzdisc, p->op == SoverD);
 
 	glViewport(m.vx, m.vy, m.v, m.v);
-	glScissor(0, 0, w, h);
+	glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
 	setblend(p->op, alpha);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, alpha ? GL_TRUE : GL_FALSE);
 	if(zb != nil){
@@ -653,39 +946,92 @@ gldraw(Memtriparam *p)
 		on = 0;
 		return 0;
 	}
+	gpuwrote(gd, r);
+	if(gz != nil && (p->mode&Zwrite))
+		gpuwrote(gz, rectaddpt(r, subpt(zb->r.min, dst->r.min)));
+	return 1;
+}
 
-	/* read back */
-	glPixelStorei(GL_PACK_ALIGNMENT, 4);
-	glPixelStorei(GL_PACK_ROW_LENGTH, dst->width);
-	glReadPixels(0, 0, w, h, f, t, byteaddr(dst, r.min));
-	if(zb != nil && (p->mode&Zwrite)){
-		switch(zi){
-		case 0:
-			glPixelStorei(GL_PACK_ALIGNMENT, 2);
-			glPixelStorei(GL_PACK_ROW_LENGTH, zb->width*2);
-			glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, byteaddr(zb, rz.min));
-			break;
-		case 1:
-			glPixelStorei(GL_PACK_ROW_LENGTH, zb->width);
-			glReadPixels(0, 0, w, h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, byteaddr(zb, rz.min));
-			break;
-		case 2:
-			/* only depths that changed: float keeps 24 of the 32 bits */
-			glPixelStorei(GL_PACK_ROW_LENGTH, w);
-			glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, zf + w*h);
-			fp = zf;
-			for(y=rz.min.y; y<rz.max.y; y++){
-				zp = (u32int*)byteaddr(zb, Pt(rz.min.x, y));
-				for(x=0; x<w; x++, fp++){
-					if(fp[w*h] == fp[0])
-						continue;
-					d = fp[w*h] * 4294967296.0;
-					zp[x] = d >= 4294967295.0 ? 0xFFFFFFFF : d <= 0 ? 0 : (u32int)d;
-				}
-			}
-			break;
+/*
+ * hwdraw: an opaque colour over an image on the GPU (memoptdraw's
+ * memset of sdval) is a clear there, so the image need not come back
+ * to the CPU. Fullsrc, so that x11's xdraw fills the X pixmap too.
+ */
+int
+hwdraw(Memdrawparam *par)
+{
+	Memimage *dst;
+	Gimg *g;
+	Rectangle r;
+	u32int v;
+	GLenum f = 0, t = 0;
+	int alpha, m;
+
+	dst = par->dst;
+	if(!on || cleartex == nil || (g = dst->data->hw) == nil || g->kind != -1 || !samelayout(g, dst))
+		return 0;
+	m = Simplesrc|Fullsrc|Simplemask|Fullmask;
+	if((par->state&m) != m || (par->op != S && par->op != SoverD))
+		return 0;
+	r = par->r;
+	pixfmt(dst->chan, &f, &t, &alpha);
+	acq();
+	if(rectinrect(g->cpudirty, r))
+		g->cpudirty = Rect(0, 0, 0, 0);	/* all of it painted over */
+	else
+		gpuready(g);
+	v = par->sdval;
+	cleartex(g->tex, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, 0, Dx(r), Dy(r), 1, f, t, &v);
+	rel();
+	gpuwrote(g, r);
+	return 1;
+}
+
+/* hwbufcopy: a depth buffer on the GPU cleared there, from a replicated 1×1 */
+int
+hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
+{
+	Gimg *g;
+	u32int v;
+	ushort h;
+	float fv, *fp;
+	int x, y;
+
+	USED(sp);
+	if(!on || cleartex == nil || (g = dst->data->hw) == nil || g->kind < 0 || !samelayout(g, dst))
+		return 0;
+	if(!(src->flags&Frepl) || Dx(src->r) != 1 || Dy(src->r) != 1 || src->data->hw != nil)
+		return 0;
+	v = pixelbits(src, src->r.min);
+	acq();
+	if(rectinrect(g->cpudirty, r))
+		g->cpudirty = Rect(0, 0, 0, 0);
+	else
+		gpuready(g);
+	x = r.min.x - g->r.min.x;
+	y = r.min.y - g->r.min.y;
+	switch(g->kind){
+	case 0:
+		h = v;
+		cleartex(g->tex, 0, x, y, 0, Dx(r), Dy(r), 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, &h);
+		break;
+	case 1:
+		cleartex(g->tex, 0, x, y, 0, Dx(r), Dy(r), 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, &v);
+		break;
+	case 2:
+		fv = v * (1.0/4294967296.0);
+		cleartex(g->tex, 0, x, y, 0, Dx(r), Dy(r), 1, GL_DEPTH_COMPONENT, GL_FLOAT, &fv);
+		/* agreed on nothing there: the read back writes every depth */
+		for(; y<r.max.y - g->r.min.y; y++){
+			fp = g->shadow + y*Dx(g->r) + x;
+			for(x=0; x<Dx(r); x++)
+				fp[x] = -1;
+			x = r.min.x - g->r.min.x;
 		}
+		break;
 	}
+	rel();
+	gpuwrote(g, r);
 	return 1;
 }
 
@@ -762,6 +1108,7 @@ px(Memimage *m, int x, int y)
 	u32int w;
 	int k;
 
+	memsync(m, m->r, Mread);
 	p = byteaddr(m, Pt(x, y));
 	w = 0;
 	for(k=0; k<m->depth/8; k++)
@@ -965,10 +1312,11 @@ glinit(void)
 			fprint(2, "devdraw: gl: %s\n", err);
 		return 0;
 	}
+	ctxdepth = 1;
 	snprint(gltest.renderer, sizeof gltest.renderer, "%s, %s",
 		(char*)glGetString(GL_RENDERER), (char*)glGetString(GL_VERSION));
 	if(s == nil && software(gltest.renderer)){
-		glctxrelease();
+		rel();
 		return 0;
 	}
 	glGetIntegerv(GL_MAJOR_VERSION, &maj);
@@ -981,7 +1329,7 @@ glinit(void)
 	if(!cc || glclipcontrol == nil){
 		if(verbose)
 			fprint(2, "devdraw: gl: %s: no glClipControl\n", gltest.renderer);
-		glctxrelease();
+		rel();
 		return 0;
 	}
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxtex);
@@ -996,7 +1344,7 @@ glinit(void)
 	glGetProgramiv(prog, GL_LINK_STATUS, &i);
 	if(!i){
 		fprint(2, "devdraw: gl: shaders do not link\n");
-		glctxrelease();
+		rel();
 		return 0;
 	}
 	usp = glGetUniformLocation(prog, "sp");
@@ -1025,6 +1373,9 @@ glinit(void)
 	glDisable(GL_DITHER);
 	glDisable(GL_CULL_FACE);
 
+	cleartex = glproc("glClearTexSubImage");
+	memsynchook = glsync;
+	memfreehook = glfree;
 	on = 1;
 	selftest();
 	if(gltest.coverage == 0)
@@ -1043,7 +1394,7 @@ glinit(void)
 				gltest.tier[i], gltest.worst[i]);
 		fprint(2, "%s\n", buf);
 	}
-	glctxrelease();
+	rel();
 	return on;
 }
 
@@ -1054,9 +1405,9 @@ hwtriangles(Memtriparam *p)
 
 	if(!glinit())
 		return 0;
-	glctxacquire();
+	acq();
 	done = on && gldraw(p);
-	glctxrelease();
+	rel();
 	if(done)
 		tridone(p->dst, p->r);
 	return done;

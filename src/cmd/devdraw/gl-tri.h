@@ -10,6 +10,7 @@ int	glctxinit(char *err, int nerr);	/* 1 if a context was made */
 void	glctxacquire(void);	/* current on the calling thread */
 void	glctxrelease(void);
 extern void	(*glclipcontrol)(GLenum, GLenum);
+void*	glproc(char*);	/* a GL function, or nil */
 
 /* window system */
 void	tridone(Memimage*, Rectangle);

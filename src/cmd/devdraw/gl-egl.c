@@ -75,3 +75,9 @@ glctxrelease(void)
 {
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 }
+
+void*
+glproc(char *name)
+{
+	return (void*)eglGetProcAddress(name);
+}

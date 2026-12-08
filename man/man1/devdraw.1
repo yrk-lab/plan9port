@@ -79,7 +79,11 @@ message of
 .MR draw 3 )
 with the GPU through OpenGL 3.3 or later with
 .BR glClipControl ,
-rendering offscreen and reading the pixels back into its images.
+keeping the images it draws on, their depth buffers and the images
+it samples on the GPU between messages;
+their pixels come back to memory only when something else reads them,
+such as a draw into the window.
+Plain fills and depth-buffer clears of such images are done on the GPU too.
 At its first triangles it tests the GPU against its own software rasterizer:
 a GPU that leaves gaps or double hits on shared edges is not used.
 Depth then meets the tolerances of
