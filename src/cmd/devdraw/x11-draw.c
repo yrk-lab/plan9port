@@ -41,6 +41,13 @@ memimagedraw(Memimage *dst, Rectangle r, Memimage *src, Point sp,
 	/* now can run memimagedraw on the in-memory bits */
 	_memimagedraw(par);
 
+	/*
+	 * A pixmap the X server never reads (onx) need not have the
+	 * bits put: text drawn glyph by glyph into an offscreen image
+	 * otherwise costs a round trip to the server for each.
+	 */
+	if(!onx(par->dst))
+		return;
 	if(xdraw(par))
 		return;
 

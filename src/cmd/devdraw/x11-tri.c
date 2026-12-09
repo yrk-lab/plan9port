@@ -90,7 +90,7 @@ helpers(void)
  * pixmaps are only ever written (the bits in memory are never behind
  * the server's, see _xgetxdata), so the area drawn need not be put.
  */
-static int
+int
 onx(Memimage *dst)
 {
 	Xwin *w;

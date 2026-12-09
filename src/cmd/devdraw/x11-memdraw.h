@@ -106,4 +106,5 @@ extern void	_xfreexdata(Memimage*);
 extern XImage	*_xgetxdata(Memimage*, Rectangle);
 extern void	_xputxdata(Memimage*, Rectangle);
 extern void	tridone(Memimage*, Rectangle);	/* x11-tri.c */
+extern int	onx(Memimage*);	/* x11-tri.c: the X server reads its pixmap */
 

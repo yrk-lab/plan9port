@@ -96,6 +96,7 @@ struct Gimg
 	int	kind;	/* -1 colour, else the depth format, 0 to Nz-1 */
 	GLuint	tex, fbo;	/* fbo: tex alone, to clear and read back */
 	Rectangle	cpudirty, gpudirty;
+	Rectangle	cpuvalid;	/* within gpudirty, read back all the same (glsync) */
 	float	*shadow;	/* ZAUTO: the depths the CPU and GPU agree on */
 	void	*win;	/* tex is the window system's buffer (glbindwin) */
 	uintptr	winbuf;
@@ -777,6 +778,15 @@ static void
 gpuwrote(Gimg *g, Rectangle r)
 {
 	g->gpudirty = runion(g->gpudirty, r);
+	if(rectXrect(g->cpuvalid, r))
+		g->cpuvalid = Rect(0, 0, 0, 0);
+}
+
+/* the CPU's copy of s is not current: the GPU changed it since */
+static int
+stale(Gimg *g, Rectangle s)
+{
+	return rectclip(&s, g->gpudirty) && !rectinrect(s, g->cpuvalid);
 }
 
 /*
@@ -796,13 +806,41 @@ glsync(Memimage *m, Rectangle r, int mode)
 		winfinish();
 		g->winsync = 1;
 	}
-	if(!rempty(g->gpudirty)){
-		if(mode != Mover || !rectinrect(g->gpudirty, r)){
+	if(mode == Mover && rectinrect(g->gpudirty, r))
+		g->gpudirty = g->cpuvalid = Rect(0, 0, 0, 0);
+	else if(!rempty(g->gpudirty)){
+		Rectangle b, u;
+
+		/*
+		 * Only the rows of r come back (text over a frame drawn on
+		 * the GPU): cpuvalid then says where the CPU's copy is
+		 * current within gpudirty. What the CPU changed (cpudirty,
+		 * a bounding box) must stay inside the current pixels, and
+		 * is loaded before any read back, which would undo it.
+		 */
+		u = mode != Mread && g->win == nil ? runion(g->cpudirty, r) : r;
+		if(!stale(g, r) && stale(g, u)){
 			acq();
-			readback(g, g->gpudirty);
+			gpuready(g);
+			rel();
+		}else if(stale(g, r)){
+			b = Rect(g->r.min.x, r.min.y, g->r.max.x, r.max.y);
+			if(g->cpuvalid.min.x == b.min.x && g->cpuvalid.max.x == b.max.x
+			&& g->cpuvalid.min.y <= b.max.y && g->cpuvalid.max.y >= b.min.y)
+				combinerect(&b, g->cpuvalid);
+			acq();
+			gpuready(g);
+			if(rectinrect(g->gpudirty, b)){
+				readback(g, g->gpudirty);
+				g->gpudirty = g->cpuvalid = Rect(0, 0, 0, 0);
+			}else{
+				u = b;
+				rectclip(&u, g->gpudirty);
+				readback(g, u);
+				g->cpuvalid = b;
+			}
 			rel();
 		}
-		g->gpudirty = Rect(0, 0, 0, 0);
 	}
 	if(mode != Mread && g->win == nil)
 		g->cpudirty = runion(g->cpudirty, r);
