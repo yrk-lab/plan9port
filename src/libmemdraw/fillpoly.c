@@ -44,7 +44,7 @@ fillcolor(Memimage *dst, int left, int right, int y, Memimage *src, Point p)
  * an opaque src) need not go through memdraw one by one: _memfillfast
  * works out dst's pixel once, by memdraw, and _memfillspan stores it.
  * The pixels are memdraw's. Not for a dst whose pixels live elsewhere
- * too (X's), a layer, or depths below 8.
+ * too (X's: memputs), a layer, or depths below 8.
  */
 static uchar	fastpix[4];
 static int	fastnb;
@@ -56,7 +56,7 @@ _memfillfast(Memimage *dst, Memimage *src, int op)
 	u32int a;
 
 	fastnb = 0;
-	if(dst->X != nil || dst->layer != nil || dst->depth < 8 || dst->depth%8 != 0)
+	if(memputs(dst) || dst->layer != nil || dst->depth < 8 || dst->depth%8 != 0)
 		return 0;
 	if(!(src->flags&Frepl) || Dx(src->r) != 1 || Dy(src->r) != 1)
 		return 0;

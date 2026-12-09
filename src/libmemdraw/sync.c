@@ -10,6 +10,20 @@
 void	(*memsynchook)(Memimage*, Rectangle, int);
 void	(*memfreehook)(Memdata*);
 
+/*
+ * Whether pixels the CPU writes must be put elsewhere too (X's
+ * pixmaps): memdraw then writes them only through memimagedraw.
+ */
+int	(*memputshook)(Memimage*);
+
+int
+memputs(Memimage *i)
+{
+	if(memputshook != nil)
+		return memputshook(i);
+	return i->X != nil;
+}
+
 void
 memsync(Memimage *i, Rectangle r, int mode)
 {

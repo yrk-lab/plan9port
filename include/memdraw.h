@@ -199,6 +199,8 @@ enum
 };
 extern void	memsync(Memimage*, Rectangle, int);
 extern void	(*memsynchook)(Memimage*, Rectangle, int);
+extern int	memputs(Memimage*);
+extern int	(*memputshook)(Memimage*);
 extern void	(*memfreehook)(Memdata*);
 extern int	hwbufcopy(Memimage*, Rectangle, Memimage*, Point);
 extern void	memimageline(Memimage*, Point, Point, int, int, int,

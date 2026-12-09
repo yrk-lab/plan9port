@@ -155,6 +155,9 @@ gfx_main(void)
 	XVisualInfo xvi;
 	XWindow xrootwin;
 
+	/* offscreen pixmaps are never read by X (onx): memdraw may store to them */
+	memputshook = onx;
+
 	/*
 	if(XInitThreads() == 0)
 		sysfatal("XInitThread: %r");
