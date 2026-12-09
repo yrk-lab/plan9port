@@ -1010,21 +1010,58 @@ glsync(Memimage *m, Rectangle r, int mode)
 			gpuready(g);
 			rel();
 		}else if(stale(g, r)){
-			b = Rect(g->r.min.x, r.min.y, g->r.max.x, r.max.y);
-			if(g->cpuvalid.min.x == b.min.x && g->cpuvalid.max.x == b.max.x
-			&& g->cpuvalid.min.y <= b.max.y && g->cpuvalid.max.y >= b.min.y)
-				combinerect(&b, g->cpuvalid);
-			acq();
-			gpuready(g);
-			if(rectinrect(g->gpudirty, b)){
-				readback(g, g->gpudirty);
-				g->gpudirty = g->cpuvalid = Rect(0, 0, 0, 0);
+			/*
+			 * cpuvalid grows to a band of whole rows taking in r's,
+			 * reading back only the rows it gains (the spans of a
+			 * line or poly come in any order). What the CPU changed
+			 * lies within cpuvalid, so needs no loading first:
+			 * loading it for each span cost a load and a read back
+			 * a span (wireframe over a frame drawn on the GPU).
+			 */
+			Rectangle v;
+
+			v = g->cpuvalid;
+			if(rempty(v) || v.min.x != g->r.min.x || v.max.x != g->r.max.x){
+				v = Rect(0, 0, 0, 0);
+				b = Rect(g->r.min.x, r.min.y, g->r.max.x, r.max.y);
 			}else{
-				u = b;
-				rectclip(&u, g->gpudirty);
-				readback(g, u);
-				g->cpuvalid = b;
+				int n;
+
+				/* at least doubled, toward r: a few read backs a frame */
+				b = runion(v, Rect(g->r.min.x, r.min.y, g->r.max.x, r.max.y));
+				n = 2*Dy(v) - Dy(b);
+				if(n > 0){
+					if(r.min.y < v.min.y)
+						b.min.y -= n;
+					else
+						b.max.y += n;
+					if(b.min.y < g->r.min.y)
+						b.min.y = g->r.min.y;
+					if(b.max.y > g->r.max.y)
+						b.max.y = g->r.max.y;
+				}
 			}
+			acq();
+			if(g->winsync || (!rempty(g->cpudirty) && (rempty(v) || !rectinrect(g->cpudirty, v)))){
+				gpuready(g);
+				v = Rect(0, 0, 0, 0);	/* nothing kept: read all of b */
+			}
+			if(rempty(v)){
+				u = b;
+				if(rectclip(&u, g->gpudirty))
+					readback(g, u);
+			}else{
+				u = Rect(b.min.x, b.min.y, b.max.x, v.min.y);
+				if(rectclip(&u, g->gpudirty))
+					readback(g, u);
+				u = Rect(b.min.x, v.max.y, b.max.x, b.max.y);
+				if(rectclip(&u, g->gpudirty))
+					readback(g, u);
+			}
+			if(rectinrect(g->gpudirty, b))
+				g->gpudirty = g->cpuvalid = Rect(0, 0, 0, 0);
+			else
+				g->cpuvalid = b;
 			rel();
 		}
 	}
@@ -1849,6 +1886,8 @@ hwdraw(Memdrawparam *par)
 	if((cleartex == nil && !es) || g->win != nil)
 		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	r = par->r;
+	if(Dx(r)*Dy(r) < hwgenmin && !rectinrect(g->cpudirty, r))
+		return 0;	/* a span of a line or poly: as hwgen's */
 	pixfmt(dst->chan, &f, &t, &alpha);
 	acq();
 	if(rectinrect(g->cpudirty, r))
@@ -2096,6 +2135,9 @@ hwgen(Memdrawparam *par, Gimg *gd)
 {
 	int ok;
 
+	/* refused before taking the context, which costs (spans of lines) */
+	if(nohwgen || Dx(par->r)*Dy(par->r) < hwgenmin)
+		return 0;
 	acq();
 	ok = hwgen1(par, gd);
 	rel();
