@@ -52,7 +52,7 @@
  * GLES 2 with extensions (es: the Raspberry Pi 3's VC4), where there
  * is no GL 3.1: the sampler path alone (else memdraw), in a GLSL ES
  * shader; depth by window z (no glClipControl) in Z16 and Z24X8 (no
- * ZAUTO); clears by glClear; no copies on the GPU. VC4 breaks ties on
+ * ZAUTO); clears by glClear; copies as two triangles (escopy). VC4 breaks ties on
  * edges bottom-right, not top-left: "exactly one", which §5.5 allows
  * (the start-up test reports it); its depth is bronze (§7.1). It puts
  * a vertex a 1/16 pixel step off when 1/w is inexact, which emit makes
@@ -125,6 +125,7 @@ static int	ctxdepth;
 static int	glpending;	/* GL drew in a window system's buffer, not yet finished */
 static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */
 static int	es;	/* GLES 2 (glctxes): the sampler path alone, no ZAUTO */
+static int	escopying;	/* escopy is drawing: src within its rectangle and clipr */
 static int	vc4;	/* VC4: emit puts vertices half a step out; depth bronze */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
 
@@ -1169,7 +1170,7 @@ fastsrc(Memtriparam *p)
 		return 0;
 	if(s->flags&Frepl)
 		return rectinrect(reach(p), s->clipr);
-	return alpha && rectinrect(s->r, s->clipr);
+	return (alpha || escopying) && rectinrect(s->r, s->clipr);
 }
 
 /*
@@ -1368,6 +1369,47 @@ gldraw(Memtriparam *p)
 }
 
 /*
+ * GLES 2's copy: r of dst from src at sp, as a quad of two triangles
+ * through gldraw: vertices on r's corners, u, v from 0 at r.min, so
+ * each pixel's centre samples the texel it copies, nearest. Within
+ * src->r and clipr already (drawclip), so fastsrc need not ask for
+ * an alpha channel to make the border transparent (escopying).
+ */
+
+static int
+escopy(Memimage *dst, Memimage *src, Rectangle r, Point sp)
+{
+	Memtriparam p;
+	Vertex v[6];
+	static int c[6][2] = { 0,0, 1,0, 1,1, 0,0, 1,1, 0,1 };
+	int i, ok;
+
+	memset(v, 0, sizeof v);
+	for(i=0; i<6; i++){
+		v[i].xy.x = 16*(c[i][0] ? r.max.x : r.min.x);
+		v[i].xy.y = 16*(c[i][1] ? r.max.y : r.min.y);
+		v[i].uv.x = (c[i][0] ? Dx(r) : 0) << 16;
+		v[i].uv.y = (c[i][1] ? Dy(r) : 0) << 16;
+		v[i].c = 0xFFFFFFFF;
+		v[i].q = 1;
+	}
+	memset(&p, 0, sizeof p);
+	p.dst = dst;
+	p.src = src;
+	p.zbuf = nil;
+	p.sp = sp;
+	p.v = v;
+	p.n = 6;
+	p.mode = 0;
+	p.op = S;
+	p.r = r;
+	escopying = 1;
+	ok = gldraw(&p);
+	escopying = 0;
+	return ok;
+}
+
+/*
  * A copy from one image on the GPU to another, as memdraw's S, or
  * SoverD of an opaque src: a frame drawn offscreen copied to the
  * window, without crossing to the CPU when the window's buffer is
@@ -1385,8 +1427,8 @@ hwcopy(Memdrawparam *par, Gimg *g)
 	dst = par->dst;
 	src = par->src;
 	m = Simplemask|Fullmask;
-	if(es || (par->state&(m|Replsrc)) != m || src->data == dst->data)
-		return 0;	/* GLES 2 has no glBlitFramebuffer */
+	if((par->state&(m|Replsrc)) != m || src->data == dst->data)
+		return 0;
 	if((gs = src->data->hw) == nil || gs->kind != -1 || !samelayout(gs, src))
 		return 0;
 	if(!pixfmt(dst->chan, &f, &t, &dalpha) || !pixfmt(src->chan, &f, &t, &salpha))
@@ -1403,6 +1445,19 @@ hwcopy(Memdrawparam *par, Gimg *g)
 		g->cpudirty = Rect(0, 0, 0, 0);
 	else
 		gpuready(g);
+	if(es){
+		/* no glBlitFramebuffer: two triangles, src nearest, white */
+		if(!escopy(dst, src, r, sr.min)){
+			rel();
+			return 0;
+		}
+		if(g->win != nil){
+			glFlush();
+			glpending = 1;
+		}
+		rel();
+		return 1;
+	}
 	r = rectsubpt(r, g->r.min);
 	sr = rectsubpt(sr, gs->r.min);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, gs->fbo);
