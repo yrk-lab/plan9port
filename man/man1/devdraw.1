@@ -73,6 +73,7 @@ undo, redo, cut, and paste.
 Where
 .I devdraw
 was built with EGL and OpenGL (Linux, X11),
+and on macOS, with Metal,
 it can draw with the GPU:
 triangles (the
 .B T
@@ -94,6 +95,8 @@ reads, such as a small draw left to
 Where the X server can share its pixmaps with OpenGL (DRI3),
 the window's image is drawn in place;
 otherwise each frame shown is read back.
+On macOS it uses Metal on the built-in GPU (the low-power one
+where there are two) and always draws the window's image in place.
 .PP
 At its first triangles,
 .I devdraw
@@ -112,7 +115,7 @@ Concave polygons and formats the GPU does not hold are left to
 .IR memdraw .
 A
 .B ZAUTO
-depth buffer is a 32-bit float one on desktop OpenGL
+depth buffer is a 32-bit float one on desktop OpenGL and Metal
 and 24 bits, as
 .BR Z24X8 ,
 on OpenGL ES 2.0.
@@ -135,6 +138,7 @@ softpipe, swrast), and the window can be drawn where it is shown (on X,
 DRI3); otherwise each frame would be read back, which costs more than
 .I memdraw
 saves.
+With Metal, always the GPU.
 The variable locks the choice:
 .B 0
 or
@@ -159,7 +163,7 @@ uses the GPU but does not draw in the window's image, reading each
 frame back (for comparing the two).
 .TP
 .B devdrawglctx
-The OpenGL context to make.
+The OpenGL context to make (not used with Metal).
 Unset, desktop OpenGL 4.5, 3.3 and 3.1 are tried in turn, then OpenGL
 ES 2.0.
 .IB major . minor ,

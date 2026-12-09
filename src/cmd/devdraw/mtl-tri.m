@@ -69,6 +69,7 @@ enum
 	Vmax	= 16384,	/* largest viewport used: x, y exact in float */
 	Nz	= 3,	/* depth formats: Z16, Z24X8, ZAUTO */
 	Kgrey	= Nz,	/* Gimg kind: a mask's 8-bit values (GREY1 to GREY8), never drawn on */
+	Kconv,	/* Gimg kind: a src in a format Metal has not, as ARGB32, never drawn on */
 	Narena	= 4,	/* upload buffers, in turn */
 	Arenasz	= 8<<20,
 	Ncommit	= 32,	/* encoders a command buffer: then committed */
@@ -91,7 +92,7 @@ struct Gimg
 	u32int	chan;
 	int	width;	/* of the image, words */
 	uchar	*addr;	/* byteaddr of r.min */
-	int	kind;	/* -1 colour, the depth format 0 to Nz-1, or Kgrey */
+	int	kind;	/* -1 colour, the depth format 0 to Nz-1, Kgrey or Kconv */
 	MTLPixelFormat	pf;
 	void	*tex;	/* id<MTLTexture>, retained */
 	Rectangle	cpudirty, gpudirty;
@@ -552,6 +553,13 @@ pixfmt(u32int chan, MTLPixelFormat *f, int *alpha)
 	return 0;
 }
 
+/* a mask's formats, held as Kgrey */
+static int
+isgrey(u32int chan)
+{
+	return chan == GREY1 || chan == GREY2 || chan == GREY4 || chan == GREY8;
+}
+
 static MTLPixelFormat
 zpf(int kind)
 {
@@ -732,7 +740,7 @@ gimg(Memimage *m, int kind)
 	f = MTLPixelFormatInvalid;
 	if(kind < 0 && !pixfmt(m->chan, &f, &a))
 		return nil;
-	if(kind == Kgrey && m->chan != GREY1 && m->chan != GREY2 && m->chan != GREY4 && m->chan != GREY8)
+	if(kind == Kgrey && !isgrey(m->chan) || kind == Kconv && (isgrey(m->chan) || zindex(m->chan) >= 0 || pixfmt(m->chan, &f, &a)))
 		return nil;
 	g = mallocz(sizeof *g, 1);
 	if(g == nil)
@@ -762,9 +770,12 @@ gimg(Memimage *m, int kind)
 		/* sampled, never drawn on */
 		f = MTLPixelFormatR8Unorm;
 		break;
+	case Kconv:
+		f = MTLPixelFormatBGRA8Unorm;
+		break;
 	}
 	g->pf = f;
-	t = newtex(f, Dx(m->r), Dy(m->r), kind != Kgrey);
+	t = newtex(f, Dx(m->r), Dy(m->r), kind < Nz);
 	if(t == nil){
 		fprint(2, "devdraw: metal: no texture for %R\n", m->r);
 		free(g->shadow);
@@ -804,14 +815,26 @@ load(Gimg *g, Rectangle r)
 	uchar *p, *row, *q;
 	float *fp, *sp;
 	u32int *zp;
-	int x, y, n, bpp, d, v, sh, k;
+	Memimage *v;
+	u32int c;
+	int x, y, n, bpp, d, sh, k;
 
 	if(!rectclip(&r, g->r))
 		return;
 	bpp = g->kind == Kgrey ? 1 : g->kind == 0 ? 2 : 4;
 	n = bpp*Dx(r);
-	if((p = upload(n*Dy(r), &b, &off)) == nil)
+	/*
+	 * Kconv: memdraw's values, from a view of g's pixels; not by
+	 * memimagedraw, which a 'd' on the GPU may be inside of: its
+	 * parameters are static.
+	 */
+	v = nil;
+	if(g->kind == Kconv && (v = allocmemimaged(g->r, g->chan, g->md, nil)) == nil)
 		return;
+	if((p = upload(n*Dy(r), &b, &off)) == nil){
+		free(v);
+		return;
+	}
 	switch(g->kind){
 	case -1:
 	case 0:
@@ -836,12 +859,25 @@ load(Gimg *g, Rectangle r)
 			row = g->addr + (y - g->r.min.y)*g->width*sizeof(u32int);
 			for(x=r.min.x; x<r.max.x; x++){
 				k = (x - g->r.min.x) + ((g->r.min.x*d) & 7)/d;	/* pixels from row's first byte */
-				v = row[k*d/8];
+				c = row[k*d/8];
 				sh = 8 - d - (k*d & 7);
-				v = (v >> sh) & ((1<<d) - 1);
-				*q++ = d == 8 ? v : v*255/((1<<d) - 1);
+				c = (c >> sh) & ((1<<d) - 1);
+				*q++ = d == 8 ? c : c*255/((1<<d) - 1);
 			}
 		}
+		break;
+	case Kconv:
+		/* as ARGB32: B, G, R, A */
+		q = p;
+		for(y=r.min.y; y<r.max.y; y++)
+		for(x=r.min.x; x<r.max.x; x++){
+			c = _imgtorgba(v, _pixelbits(v, Pt(x, y)));
+			*q++ = c>>8;
+			*q++ = c>>16;
+			*q++ = c>>24;
+			*q++ = c;
+		}
+		free(v);
 		break;
 	}
 	copytotex(g, r, b, off, n);
@@ -1304,6 +1340,13 @@ srcbind(Memtriparam *p, Rectangle *tr, int *alpha)
 	if(pixfmt(s->chan, &f, alpha) && (g = gimg(s, -1)) != nil){
 		gpuready(g);
 		*tr = g->r;
+		return TEX(g);
+	}
+	if(!pixfmt(s->chan, &f, alpha) && !isgrey(s->chan) && (g = gimg(s, Kconv)) != nil && g->kind == Kconv){
+		/* kept converted: loaded again only where the CPU changes it */
+		gpuready(g);
+		*tr = g->r;
+		*alpha = 1;
 		return TEX(g);
 	}
 	if(s->flags&Frepl)
@@ -1970,20 +2013,21 @@ sampled(Memimage *m, Rectangle q, int *mode)
 {
 	Gimg *g;
 	MTLPixelFormat f;
-	int a;
+	int a, k;
 
 	if(m->flags&Frepl){
 		if(!rectinrect(q, m->clipr))
 			return nil;
 	}
-	if(pixfmt(m->chan, &f, &a)){
-		*mode = 1;
-		g = gimg(m, -1);
-	}else{
-		*mode = 2;
-		g = gimg(m, Kgrey);
-	}
-	if(g == nil || !samelayout(g, m))
+	if(pixfmt(m->chan, &f, &a))
+		k = -1;
+	else if(isgrey(m->chan))
+		k = Kgrey;
+	else
+		k = Kconv;	/* as ARGB32 */
+	*mode = k == Kgrey ? 2 : 1;
+	g = gimg(m, k);
+	if(g == nil || g->kind != k || !samelayout(g, m))
 		return nil;
 	return g;
 }
@@ -2180,7 +2224,7 @@ hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 	int x, y;
 
 	USED(sp);
-	if(!on || (g = dst->data->hw) == nil || g->kind < 0 || g->kind == Kgrey || !samelayout(g, dst))
+	if(!on || (g = dst->data->hw) == nil || g->kind < 0 || g->kind >= Nz || !samelayout(g, dst))
 		return 0;
 	if(!(src->flags&Frepl) || Dx(src->r) != 1 || Dy(src->r) != 1 || src->data->hw != nil)
 		return 0;
@@ -2680,8 +2724,10 @@ mkstates(void)
 
 /*
  * Make the device's state and run the start-up test, once. As
- * gl-tri.c, $devdrawgl: unset, Metal draws if the test passes; v, the
- * same, reporting the test on stderr; 0 or off, memdraw draws all;
+ * gl-tri.c, $devdrawgl: unset or any value but 0 and off, Metal draws
+ * if the test passes (every Mac GPU draws the window in place, so it
+ * always pays); a leading v reports the test on stderr; 0 or off
+ * (v0, voff), memdraw draws all;
  * nowin, a window's image is read back for the window (for comparing);
  * stats, what crossed between CPU and GPU, every 100 'T's.
  * $devdrawglmin and $devdrawglpoly as gl-tri.c's.
@@ -2689,7 +2735,7 @@ mkstates(void)
 int
 mtlinit(void)
 {
-	char *s, *mn;
+	char *s, *mn, *k;
 	int verbose, i;
 
 	if(inited)
@@ -2697,7 +2743,8 @@ mtlinit(void)
 	inited = 1;
 	s = getenv("devdrawgl");
 	verbose = s != nil && s[0] == 'v';
-	if(s != nil && (strcmp(s, "0") == 0 || strcmp(s, "off") == 0))
+	k = s == nil ? "" : s + verbose;
+	if(strcmp(k, "0") == 0 || strcmp(k, "off") == 0)
 		return 0;
 	dev = (__bridge id<MTLDevice>)mtldevice();
 	queue = (__bridge id<MTLCommandQueue>)mtlqueue();

@@ -101,6 +101,12 @@ img(Rectangle r, u32int chan)
 			b[i+2] = b[i+2] % (b[i+3] + 1);
 		}
 	}
+	if(chan == RGBA32)
+		for(i=0; i+3<n; i+=4){
+			b[i+1] = b[i+1] % (b[i] + 1);
+			b[i+2] = b[i+2] % (b[i] + 1);
+			b[i+3] = b[i+3] % (b[i] + 1);
+		}
 	loadmemimage(m, r, b, n);
 	free(b);
 	return m;
@@ -243,6 +249,7 @@ zdiffer(Memimage *a, Memimage *b)
 }
 
 static u32int dchans[] = { ARGB32, XRGB32, ABGR32, XBGR32 };
+static u32int schans[] = { XRGB32, RGBA32, RGB24, RGB16, CMAP8 };
 static char *opname[] = { "Clear", "DoutS", "SoutD", "SxorD", "DinS", "D", "DatopS", "DoverS",
 	"SinD", "SatopD", "S", "SoverD" };
 
@@ -382,7 +389,7 @@ dtest(int n)
 		src[0] = colour(ARGB32, rnd()<<16 ^ rnd());
 		src[1] = colour(GREY8, rnd()<<16 ^ rnd());
 		src[2] = img(Rect(0, 0, W, H), ARGB32);
-		src[3] = img(Rect(0, 0, W, H), XRGB32);
+		src[3] = img(Rect(0, 0, W, H), schans[nrnd(nelem(schans))]);	/* converted for the GPU (Kconv) but XRGB32 */
 		src[4] = img(Rect(3, 5, 16, 12), ARGB32);
 		src[4]->flags |= Frepl;
 		src[4]->clipr = Rect(-1000, -1000, 1000, 1000);
