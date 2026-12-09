@@ -26,6 +26,7 @@ struct Mtltest
 	int	bilinear;	/* the sampler's bilinear against exact: worst channel */
 	char	*ctier;	/* its colour tier (Q50) */
 	int	cbound;	/* what bilinear colour is held to, as drawn */
+	double	gpu;	/* with $devdrawgl's stats: seconds the GPU took so far */
 };
 extern Mtltest	mtltest;
 int	mtlinit(void);

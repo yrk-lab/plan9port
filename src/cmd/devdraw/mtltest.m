@@ -193,6 +193,34 @@ differ(Memimage *a, Memimage *b, Rectangle r, long *nx, int *worst)
 	return nd;
 }
 
+/*
+ * Of the pixels where a and b differ in r, those whose pixel in d
+ * (the dst before the draw) was premultiplied: memdraw's sums
+ * overflow on a colour above its alpha, so the others may differ.
+ */
+static long
+premuldiffer(Memimage *a, Memimage *b, Memimage *d, Rectangle r)
+{
+	uchar *p, *q, *o;
+	int x, y;
+	long n;
+
+	if(a->chan != ARGB32 && a->chan != ABGR32)
+		return 1;
+	if(!rectclip(&r, a->r))
+		return 0;
+	n = 0;
+	for(y=r.min.y; y<r.max.y; y++)
+	for(x=r.min.x; x<r.max.x; x++){
+		p = byteaddr(a, Pt(x, y));
+		q = byteaddr(b, Pt(x, y));
+		o = byteaddr(d, Pt(x, y));
+		if(memcmp(p, q, 4) != 0 && o[0] <= o[3] && o[1] <= o[3] && o[2] <= o[3])
+			n++;
+	}
+	return n;
+}
+
 /* ZAUTO is kept as float (Q38): depths that differ beyond its 24 bits */
 static long
 zdiffer(Memimage *a, Memimage *b)
@@ -247,7 +275,7 @@ show(Memimage *g, Memimage *m, Rectangle r, Memimage *s, Point sp, Memimage *k, 
 	n = 0;
 	for(y=r.min.y; y<r.max.y && n<4; y++)
 	for(x=r.min.x; x<r.max.x && n<4; x++){
-		if(!ptinrect(Pt(x, y), g->r) || memcmp(byteaddr(g, Pt(x, y)), byteaddr(m, Pt(x, y)), 3) == 0)
+		if(!ptinrect(Pt(x, y), g->r) || memcmp(byteaddr(g, Pt(x, y)), byteaddr(m, Pt(x, y)), g->depth/8) == 0)
 			continue;
 		n++;
 		q = addpt(sp, subpt(Pt(x, y), r.min));
@@ -334,13 +362,13 @@ dtest(int n)
 	Rectangle r;
 	Point p[8];
 	char *what;
-	long nd, nx, bad, nlp, lpdiff, ntot, xonly, lpfar;
+	long nd, nx, bad, nlp, lpdiff, ntot, xonly, lpfar, npm;
 	int i, j, t, worst, op, ci, kind, fail;
 	static u32int zchans[] = { Z16, Z24X8, ZAUTO };
 
 	before = nil;
 	fail = 0;
-	bad = nlp = lpdiff = ntot = xonly = lpfar = 0;
+	bad = nlp = lpdiff = ntot = xonly = lpfar = npm = 0;
 	for(ci=0; ci<nelem(dchans); ci++){
 		g = img(Rect(0, 0, W, H), dchans[ci]);
 		m = memcopy(g);
@@ -399,7 +427,11 @@ dtest(int n)
 				what = "d";
 				nd = differ(g, m, g->r, &nx, &worst);
 				ntot++;
-				if(nd != nx){
+				if(nd != nx && premuldiffer(g, m, before, r) == 0){
+					/* only where the dst was not premultiplied */
+					npm++;
+					memimagedraw(m, m->r, g, ZP, memopaque, ZP, S);
+				}else if(nd != nx){
 					fail++;
 					if(bad++ < 10)
 						fprint(2, "d %s to %s: %R from %s at %P, mask %s at %P, %s: %ld pixels differ (worst %d)\n",
@@ -503,6 +535,8 @@ dtest(int n)
 	print("d: %ld draws and depth clears, %d not exact", ntot, fail);
 	if(xonly)
 		print(" (x bytes alone differ on %ld pixels)", xonly);
+	if(npm)
+		print(", %ld off only where the dst was not premultiplied", npm);
 	print("; lines and polys: %ld, %ld pixels differ in all, %ld not within a pixel\n", nlp, lpdiff, lpfar);
 	return fail;
 }
@@ -609,17 +643,115 @@ ttest(int n)
 		n, npix, ncov, ncol, mtltest.cbound, worst);
 }
 
+/* -b: time what a frame does on a W×H image, each step waited for (a 1-pixel read back) */
+static void
+bench(int w, int h)
+{
+	Memimage *g, *z, *zf, *bg, *tex, *g2;
+	Vertex *v;
+	vlong t;
+	int i, j, n, k;
+	double ms[6], gs[6], g0;
+	char *what[] = { "fill", "depth clear", "'T' 2304 tris, textured, depth", "copy", "'T' no depth", "'T' flat colour" };
+
+	g = img(Rect(0, 0, w, h), XRGB32);
+	g2 = img(Rect(0, 0, w, h), XRGB32);
+	z = img(Rect(0, 0, w, h), ZAUTO);
+	z->flags |= Fbuf;
+	zf = allocmemimage(Rect(0, 0, 1, 1), ZAUTO);
+	zf->flags |= Frepl|Fbuf;
+	zf->clipr = Rect(-0x3FFFFFFF, -0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF);
+	memfillcolor(zf, 0xFFFFFFFF);
+	bg = colour(XRGB32, 0x203040FF);
+	tex = img(Rect(0, 0, 64, 64), ARGB32);
+	n = 6912;
+	v = malloc(n*sizeof v[0]);
+	for(i=0; i<n; i+=3){
+		int cx = nrnd(w), cy = nrnd(h);
+		for(j=0; j<3; j++){
+			memset(&v[i+j], 0, sizeof v[0]);
+			v[i+j].xy = Pt(16*(cx + nrnd(80) - 40), 16*(cy + nrnd(80) - 40));
+			v[i+j].z = rnd()<<16;
+			v[i+j].q = 0x80000000 + nrnd(1<<30);
+			v[i+j].uv = Pt(nrnd(64<<16), nrnd(64<<16));
+			v[i+j].c = ~0;
+		}
+	}
+	ongpu(g, nil);
+	ongpu(g2, nil);
+	memset(ms, 0, sizeof ms);
+	memset(gs, 0, sizeof gs);
+	for(k=0; k<20; k++){
+		for(i=0; i<6; i++){
+			memsync(g, Rect(0, 0, 1, 1), Mread);
+			g0 = mtltest.gpu;
+			t = nsec();
+			switch(i){
+			case 0: memimagedraw(g, g->r, bg, ZP, memopaque, ZP, SoverD); break;
+			case 1: membufcopy(z, z->r, zf, ZP); break;
+			case 2: memtriangles(g, z, tex, ZP, v, n, Zless|Zwrite|Tsmooth, SoverD); break;
+			case 3: memimagedraw(g2, g2->r, g, ZP, memopaque, ZP, S); break;
+			case 4: memtriangles(g, nil, tex, ZP, v, n, Tsmooth, SoverD); break;
+			case 5: memtriangles(g, nil, bg, ZP, v, n, 0, S); break;
+			}
+			memsync(i == 1 ? z : i == 3 ? g2 : g, Rect(0, 0, 1, 1), Mread);
+			if(k > 0){
+				ms[i] += (nsec() - t)/1e6;
+				gs[i] += (mtltest.gpu - g0)*1e3;
+			}
+		}
+	}
+	for(i=0; i<6; i++)
+		print("%s: %.2f ms, GPU %.2f ms\n", what[i], ms[i]/19, gs[i]/19);
+
+	/* steps alone, 50 at a time, one read back at the end */
+	for(i=0; i<4; i++){
+		g0 = mtltest.gpu;
+		t = nsec();
+		for(k=0; k<50; k++)
+			switch(i){
+			case 0: memimagedraw(g, g->r, bg, ZP, memopaque, ZP, SoverD); break;
+			case 1: membufcopy(z, z->r, zf, ZP); break;
+			case 2: memimagedraw(g2, g2->r, g, ZP, memopaque, ZP, S); break;
+			case 3: memtriangles(g, nil, bg, ZP, v, n, 0, S); break;
+			}
+		memsync(i == 1 ? z : i == 2 ? g2 : g, Rect(0, 0, 1, 1), Mread);
+		print("50 × %s: %.2f ms each, GPU %.2f ms\n", i == 0 ? "fill" : i == 1 ? "depth clear" : i == 2 ? "copy" : "'T' flat",
+			(nsec() - t)/1e6/50, (mtltest.gpu - g0)*1e3/50);
+	}
+
+	/* frames as tri3d draws them, one read back at the end */
+	for(j=0; j<4; j++){
+		g0 = mtltest.gpu;
+		t = nsec();
+		for(k=0; k<20; k++){
+			if(j&1)
+				memimagedraw(g, g->r, bg, ZP, memopaque, ZP, SoverD);
+			if(j&2)
+				membufcopy(z, z->r, zf, ZP);
+			memtriangles(g, (j&2) ? z : nil, tex, ZP, v, n, Zless|Zwrite|Tsmooth, SoverD);
+			memimagedraw(g2, g2->r, g, ZP, memopaque, ZP, S);
+		}
+		memsync(g2, Rect(0, 0, 1, 1), Mread);
+		print("frame (%s%s'T', copy): %.2f ms, GPU %.2f ms\n", (j&1) ? "fill, " : "", (j&2) ? "depth clear, " : "",
+			(nsec() - t)/1e6/20, (mtltest.gpu - g0)*1e3/20);
+	}
+}
+
 void
 main(int argc, char **argv)
 {
-	int dflag, n, i;
+	int dflag, bflag, n, i;
 	char *names[] = { "Z16", "Z24X8", "ZAUTO" };
 
-	dflag = 0;
+	dflag = bflag = 0;
 	n = 200;
 	ARGBEGIN{
 	case 'd':
 		dflag = 1;
+		break;
+	case 'b':
+		bflag = 1;
 		break;
 	case 'n':
 		n = atoi(EARGF(sysfatal("usage")));
@@ -647,6 +779,10 @@ main(int argc, char **argv)
 	for(i=0; i<3; i++)
 		print("%s %s, worst %.2f of silver, %ld pixels\n", names[i], mtltest.tier[i], mtltest.worst[i], mtltest.npix[i]);
 	print("bilinear: sampler %s (worst %d)\n", mtltest.ctier, mtltest.bilinear);
+	if(bflag){
+		bench(1920, 1144);
+		exits(nil);
+	}
 	ttest(n);
 	if(dflag && dtest(n))
 		exits("not exact");

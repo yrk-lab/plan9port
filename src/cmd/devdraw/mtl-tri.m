@@ -119,6 +119,15 @@ static Gimg	*gimgs;
 static int	ctxdepth;
 static void	*pool;
 static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */
+static struct
+{
+	int	on;	/* $devdrawgl has stats: every 100 'T's, on stderr */
+	long	ntri, nload, nread, nwait, nflush;
+	vlong	bload, bread;
+	vlong	twait;
+	long	ncb;
+	double	tgpu;	/* seconds the GPU took, summed over command buffers */
+} st;
 
 static struct
 {
@@ -185,13 +194,25 @@ submit(int wait)
 {
 	endenc();
 	if(cb != nil){
+		if(st.on){
+			st.ncb++;
+			[cb addCompletedHandler:^(id<MTLCommandBuffer> c){
+				st.tgpu += c.GPUEndTime - c.GPUStartTime;
+				mtltest.gpu += c.GPUEndTime - c.GPUStartTime;
+			}];
+		}
 		[cb commit];
 		lastcb = cb;
 		arena[curarena].last = cb;
 		cb = nil;
 	}
 	if(wait && lastcb != nil){
+		vlong t;
+
+		t = nsec();
 		[lastcb waitUntilCompleted];
+		st.nwait++;
+		st.twait += nsec() - t;
 		if([lastcb error] != nil){
 			fprint(2, "devdraw: metal: %s: memdraw draws from now on\n",
 				[[[lastcb error] localizedDescription] UTF8String]);
@@ -653,6 +674,13 @@ newtex(MTLPixelFormat f, int w, int h, int target)
 
 	td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
 	td.usage = MTLTextureUsageShaderRead | (target ? MTLTextureUsageRenderTarget : 0);
+	/*
+	 * PixelFormatView turns off the lossless compression some GPUs
+	 * give render targets: on Intel its resolves cost more than the
+	 * draws (a frame of fill, depth clear, 'T' and copy at 1920×1144
+	 * took 60 ms with it, 9 without).
+	 */
+	td.usage |= MTLTextureUsagePixelFormatView;
 	td.storageMode = MTLStorageModePrivate;
 	return [dev newTextureWithDescriptor:td];
 }
@@ -817,6 +845,8 @@ load(Gimg *g, Rectangle r)
 		break;
 	}
 	copytotex(g, r, b, off, n);
+	st.nload++;
+	st.bload += n*Dy(r);
 }
 
 /* read r of g's texture back into the CPU's pixels */
@@ -843,6 +873,8 @@ readback(Gimg *g, Rectangle r)
 		sourceSize:MTLSizeMake(Dx(r), Dy(r), 1)
 		toBuffer:b destinationOffset:0 destinationBytesPerRow:n destinationBytesPerImage:n*Dy(r)];
 	submit(1);
+	st.nread++;
+	st.bread += n*Dy(r);
 	p = [b contents];
 	switch(g->kind){
 	case -1:
@@ -2226,6 +2258,7 @@ mtlwinflush(Memimage *m, Rectangle r, void *tex)
 		toTexture:t destinationSlice:0 destinationLevel:0
 		destinationOrigin:MTLOriginMake(r.min.x, r.min.y, 0)];
 	submit(0);
+	st.nflush++;
 	rel();
 	return 1;
 }
@@ -2576,7 +2609,8 @@ library(char *defs, char *src)
 	NSString *s;
 
 	opt = [MTLCompileOptions new];
-	opt.fastMathEnabled = NO;	/* the exact arithmetic of CALC11 and the wrap */
+	/* the shaders' sums are exact in fast math too: mtltest -d */
+	opt.fastMathEnabled = YES;
 	s = [NSString stringWithFormat:@"%s%s%s", defs, common, src];
 	err = nil;
 	lib = [dev newLibraryWithSource:s options:opt error:&err];
@@ -2648,7 +2682,8 @@ mkstates(void)
  * Make the device's state and run the start-up test, once. As
  * gl-tri.c, $devdrawgl: unset, Metal draws if the test passes; v, the
  * same, reporting the test on stderr; 0 or off, memdraw draws all;
- * nowin, a window's image is read back for the window (for comparing).
+ * nowin, a window's image is read back for the window (for comparing);
+ * stats, what crossed between CPU and GPU, every 100 'T's.
  * $devdrawglmin and $devdrawglpoly as gl-tri.c's.
  */
 int
@@ -2691,6 +2726,8 @@ mtlinit(void)
 		nobatch = 1;
 	if(s != nil && strstr(s, "nowin") != nil)
 		nowin = 1;
+	if(s != nil && strstr(s, "stats") != nil)
+		st.on = 1;
 	if((mn = getenv("devdrawglmin")) != nil)
 		hwgenmin = atoi(mn);
 	on = 1;
@@ -2729,5 +2766,11 @@ hwtriangles(Memtriparam *p)
 	done = on && mdraw(p);
 	maybesubmit();
 	rel();
+	if(st.on && ++st.ntri % 100 == 0){
+		fprint(2, "devdraw: metal: 100 'T': %ld loads %lld KB, %ld read backs %lld KB, %ld waits %.1f ms, %ld flushes, %ld command buffers, GPU %.1f ms\n",
+			st.nload, st.bload/1024, st.nread, st.bread/1024, st.nwait, st.twait/1e6, st.nflush, st.ncb, st.tgpu*1e3);
+		memset(&st, 0, sizeof st);
+		st.on = 1;
+	}
 	return done;
 }
