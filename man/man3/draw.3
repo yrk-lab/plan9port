@@ -695,6 +695,31 @@ every
 .B Drawop
 saturates each channel at 255.
 .IP
+.MR Memdraw 3
+draws triangles exactly; a server may take faster ways within one depth
+unit, 1 per color channel, and 1/16 texel in
+.B uv
+on affine triangles, \(12 on others.
+A server drawing with a GPU (see
+.MR devdraw 1 )
+may stray further, as its start-up test reports:
+in depth by 2^\-21 +
+.IR m /64
+of the full range, where
+.I m
+is the triangle's larger depth slope per pixel,
+or 2^\-13 +
+.IR m /64
+on the Raspberry Pi 3's VideoCore IV, which also gives a pixel centred
+on a shared edge to either triangle, but to one;
+by 2 per channel after bilinear sampling (4 on VideoCore IV);
+and in
+.B uv
+by 1/256 of its change over a pixel, which matters only on slivers.
+Such a server may also draw lines and polygons as triangles, putting a
+pixel near an edge one pixel off and drawing or missing slivers thinner
+than a pixel; their colors are exact.
+.IP
 .I Triangles
 returns 0, or \-1 if
 .I n

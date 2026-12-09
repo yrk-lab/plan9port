@@ -68,41 +68,52 @@ there is no way to type
 variants,
 so there is no access to keyboard shortcuts for
 undo, redo, cut, and paste.
-.SS "Triangles through OpenGL
+.SS "Drawing with the GPU
 .PP
 Where
 .I devdraw
-was built with EGL and OpenGL (Linux),
-it draws triangles (the
+was built with EGL and OpenGL (Linux, X11),
+it can draw with the GPU:
+triangles (the
 .B T
 message of
-.MR draw 3 )
-with the GPU through OpenGL 3.1 or later with depth clamp, texture swizzle and
+.MR draw 3 ),
+and, on images already on the GPU,
+fills, copies, any other draw with its source and mask,
+and lines and polygons as triangles.
+It uses desktop OpenGL 3.1 or later with depth clamp, texture swizzle
+and
 .BR glClipControl ,
-keeping the images it draws on, their depth buffers and the images
-it samples on the GPU between messages;
-their pixels come back to memory only when something else reads them,
-such as a draw into the window.
-Plain fills and depth-buffer clears of such images are done on the GPU too.
-At its first triangles it tests the GPU against its own software rasterizer:
+or OpenGL ES 2.0 with depth textures, BGRA and border clamping
+(the Raspberry Pi 3's VideoCore IV).
+Images it draws on, their depth buffers and the images it samples stay
+on the GPU between messages;
+their pixels come back to memory only for the rows something else
+reads, such as a small draw left to
+.MR memdraw 3 .
+Where the X server can share its pixmaps with OpenGL (DRI3),
+the window's image is drawn in place;
+otherwise each frame shown is read back.
+.PP
+At its first triangles,
+.I devdraw
+tests the GPU against
+.MR memdraw 3 :
 a GPU that leaves gaps or double hits on shared edges is not used.
-Depth then meets the tolerances of
-.MR memdraw 3 ,
-not always its exact values.
-The environment variable
-.B devdrawgl
-chooses:
-unset, OpenGL is used if it is a GPU's, not a software renderer such as Mesa's llvmpipe;
-.B on
-or
-.BR 1 ,
-whenever there is OpenGL;
-.BR v ,
-the same, and the test's result is printed on standard error;
-.B 0
-or
-.BR off ,
-never.
+Otherwise depth, bilinear sampling and line and polygon edges meet the
+tolerances of
+.MR draw 3
+(the tier is printed with
+.BR devdrawgl=v ),
+not always
+.IR memdraw 's
+exact values; other draws are exact.
+Concave polygons, depth buffers of type
+.B ZAUTO
+on OpenGL ES, and formats the GPU does not hold are left to
+.IR memdraw .
+.PP
+The variables in ENVIRONMENT below choose and tune it.
 Setting
 .B DEVDRAWGL=no
 in
@@ -110,6 +121,94 @@ in
 builds
 .I devdraw
 without OpenGL.
+.SH ENVIRONMENT
+.TP
+.B devdrawgl
+Whether to draw with OpenGL.
+Unset, it is used if the context is desktop OpenGL from a GPU, not a
+software renderer (Mesa's llvmpipe, softpipe, swrast), and not OpenGL ES 2.0,
+whose window must be read back for each frame without DRI3.
+.B 0
+or
+.BR off :
+never.
+Any other value, such as
+.B 1
+or
+.BR on :
+whenever a context can be made.
+A value starting with
+.B v
+also prints the renderer and the start-up test's result on standard error.
+A value containing
+.BR nowin ,
+such as
+.BR 1nowin ,
+does not draw in the window's image, but reads each frame back (for
+comparing the two).
+.TP
+.B devdrawglctx
+The OpenGL context to make.
+Unset, desktop OpenGL 4.5, 3.3 and 3.1 are tried in turn, then OpenGL
+ES 2.0.
+.IB major . minor ,
+such as
+.BR 3.1 ,
+only that desktop version;
+.BR es2 ,
+only OpenGL ES 2.0 (with
+.B devdrawgl=1
+to use it).
+Other values make no context.
+.TP
+.B devdrawglmin
+The area in pixels under which a draw
+.RB ( d )
+on an image on the GPU is left to
+.I memdraw
+on the rows read back, so that text, a draw a glyph, stays on the CPU;
+a plain fill that small is queued with lines and polygons instead (see
+.BR devdrawglpoly ).
+Default 4096 (64\(mu64);
+.B 0
+sends every draw the GPU can do.
+.TP
+.B devdrawglpoly
+.B 0
+leaves lines, polygons, line ends and small fills to
+.IR memdraw .
+Otherwise, convex polygons, disc ends and small fills of one opaque
+color under
+.B S
+or
+.B SoverD
+are queued and drawn on the GPU as triangles, one draw a run.
+.TP
+.B NPROC
+The number of processors
+.I memdraw
+uses for triangles, in horizontal bands, when the GPU does not draw them.
+Default: the processors online, at most 16.
+.TP
+.B DEVDRAWTRACE
+Non-zero prints each message between client and
+.I devdraw
+on standard error.
+.TP
+.B EGL_LOG_LEVEL
+Mesa's EGL warnings;
+.I devdraw
+sets it to
+.B fatal
+if unset.
+.TP
+.B mousebuttonmap
+Digits giving the button each X mouse button reports, from button 1:
+.B 132
+swaps buttons 2 and 3.
+.TP
+.B mousedebug
+Non-zero prints the button map on standard error.
 .SH SOURCE
 .B \*9/src/cmd/devdraw
 .SH "SEE ALSO

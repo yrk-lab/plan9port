@@ -38,7 +38,8 @@ iprint,
 hwdraw,
 hwtriangles,
 hwbufcopy,
-memsync \- drawing routines for memory-resident images
+memsync,
+memputs \- drawing routines for memory-resident images
 .SH SYNOPSIS
 .nf
 .B #include <u.h>
@@ -173,6 +174,12 @@ int	hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 void	memsync(Memimage *i, Rectangle r, int mode)
 void	(*memsynchook)(Memimage *i, Rectangle r, int mode)
 void	(*memfreehook)(Memdata *d)
+int	(*memfillpolyhook)(Memimage *dst, Point *vert, int nvert,
+	    int w, Memimage *src, int fixshift, int op)
+int	(*memdischook)(Memimage *dst, Rectangle r, Memimage *disc,
+	    Memimage *src, int op)
+int	memputs(Memimage *i)
+int	(*memputshook)(Memimage *i)
 .ft R
 .SH DESCRIPTION
 The
@@ -479,6 +486,39 @@ must bring the copy in memory up to date and note what will change.
 is called before the
 .B Memdata
 of such an image is freed.
+Such a client may also draw polygons and line ends itself:
+.I memfillpoly
+and
+.I memimageline
+call
+.I memfillpolyhook
+with each polygon
+.RI ( vert
+in units of
+.RI 1/2^ fixshift
+pixel,
+.I w
+the winding rule)
+and
+.I memdischook
+with each disc end
+.RI ( disc ,
+a brush, drawn at
+.IR r )
+of an image whose
+.B hw
+is set; a hook that draws it returns 1, else 0 and memdraw draws it.
+.PP
+.I Memputs
+says whether the pixels of
+.I i
+are kept elsewhere too, by the window system
+(on X, an image with a pixmap),
+so that memdraw writes them only through
+.IR memimagedraw ;
+.IR memputshook ,
+if set, decides instead.
+.PP
 .I Memtriangles
 computes depth and color exactly; perspective texture coordinates
 are exact at most 16 pixels apart and within \(14 texel between.
