@@ -28,6 +28,10 @@ HFILES=\
 $O.drawclient: drawclient.$O
 	$LD -o $target $prereq
 
+# mtl-tri.m against memdraw, without a window (macOS)
+$O.mtltest: mtltest.$O mtl-tri.$O
+	$LD -o $target $prereq
+
 $O.mklatinkbd: mklatinkbd.$O
 	$LD -o $target $prereq
 
@@ -42,7 +46,7 @@ $O.macargv: $MACARGV
 %.$O: %.m
 	$CC $CFLAGS $OBJCFLAGS -fobjc-arc -o $target $stem.m
 
-CLEANFILES=$O.devdraw $O.macargv $O.drawclient $O.mklatinkbd latin1.h
+CLEANFILES=$O.devdraw $O.macargv $O.drawclient $O.mklatinkbd $O.mtltest latin1.h
 
 install: mklatinkbd.install
 install:Q:

@@ -62,8 +62,9 @@ if [ $WSYSTYPE = x11 ]; then
 		echo 'LDFLAGS=$LDFLAGS -lEGL -lGL'
 	fi
 elif [ $WSYSTYPE = mac ]; then
-	echo 'WSYSOFILES=$WSYSOFILES mac-draw.o mac-screen.o'
-	echo 'WSYSHFILES='
+	# triangles ('T') and draws on the GPU through Metal (mtl-tri.m)
+	echo 'WSYSOFILES=$WSYSOFILES mac-draw.o mac-screen.o mtl-tri.o'
+	echo 'WSYSHFILES=mtl-tri.h'
 	echo 'MACARGV=macargv.o'
 elif [ $WSYSTYPE = nowsys ]; then
 	echo 'WSYSOFILES=nowsys.o'

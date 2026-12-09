@@ -23,6 +23,7 @@
 #include "devdraw.h"
 #include "bigarrow.h"
 #include "glendapng.h"
+#include "mtl-tri.h"
 
 AUTOFRAMEWORK(Cocoa)
 AUTOFRAMEWORK(Metal)
@@ -117,6 +118,49 @@ rpc_shutdown(void)
 	return client0 != nil;
 }
 @end
+
+/*
+ * The one Metal device and queue: the windows are shown through them,
+ * and mtl-tri.m draws through them, so that its work comes first.
+ */
+static id<MTLDevice>	mtldev;
+static id<MTLCommandQueue>	mtlq;
+
+void*
+mtldevice(void)
+{
+	NSArray *all;
+
+	if(mtldev == nil){
+		all = MTLCopyAllDevices();
+		for(id d in all){
+			if([d isLowPower] && ![d isRemovable]){
+				mtldev = d;
+				break;
+			}
+		}
+		if(mtldev == nil)
+			mtldev = MTLCreateSystemDefaultDevice();
+		if(mtldev == nil && [all count] > 0)
+			mtldev = all[0];
+	}
+	return (__bridge void*)mtldev;
+}
+
+void*
+mtlqueue(void)
+{
+	if(mtlq == nil && mtldevice() != nil)
+		mtlq = [mtldev newCommandQueue];
+	return (__bridge void*)mtlq;
+}
+
+/* a window's image: shown through mtlwinflush */
+int
+mtlwinimg(Memimage *m)
+{
+	return m->screenref > 0;
+}
 
 @interface DrawLayer : CAMetalLayer
 @property (nonatomic, retain) id<MTLCommandQueue> cmd;
@@ -236,7 +280,6 @@ rpc_attach(Client *c, char *label, char *winsize)
 	Rectangle wr;
 	int set;
 	char *s;
-	NSArray *allDevices;
 
 	NSWindowStyleMask Winstyle = NSWindowStyleMaskTitled
 		| NSWindowStyleMaskClosable
@@ -285,21 +328,10 @@ rpc_attach(Client *c, char *label, char *winsize)
 	[self setWantsLayer:YES];
 	[self setLayerContentsRedrawPolicy:NSViewLayerContentsRedrawOnSetNeedsDisplay];
 
-	id<MTLDevice> device = nil;
-	allDevices = MTLCopyAllDevices();
-	for(id mtlDevice in allDevices) {
-		if ([mtlDevice isLowPower] && ![mtlDevice isRemovable]) {
-			device = mtlDevice;
-			break;
-		}
-	}
-	if(!device)
-		device = MTLCreateSystemDefaultDevice();
-
 	DrawLayer *layer = (DrawLayer*)[self layer];
 	self.dlayer = layer;
-	layer.device = device;
-	layer.cmd = [device newCommandQueue];
+	layer.device = (__bridge id<MTLDevice>)mtldevice();
+	layer.cmd = (__bridge id<MTLCommandQueue>)mtlqueue();
 	layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 	layer.framebufferOnly = YES;
 	layer.opaque = YES;
@@ -503,11 +535,13 @@ rpc_flush(Client *client, Rectangle r)
 		// the lock avoids drawing partial updates, which makes
 		// animations like sweeping windows much less flickery.
 		qlock(&drawlk);
-		[self.dlayer.texture
-			replaceRegion:MTLRegionMake2D(r.min.x, r.min.y, Dx(r), Dy(r))
-			mipmapLevel:0
-			withBytes:byteaddr(self.img, Pt(r.min.x, r.min.y))
-			bytesPerRow:self.img->width*sizeof(u32int)];
+		// Drawn on the GPU (mtl-tri.m): copied there, not loaded from memory.
+		if(!mtlwinflush(self.img, r, (__bridge void*)self.dlayer.texture))
+			[self.dlayer.texture
+				replaceRegion:MTLRegionMake2D(r.min.x, r.min.y, Dx(r), Dy(r))
+				mipmapLevel:0
+				withBytes:byteaddr(self.img, Pt(r.min.x, r.min.y))
+				bytesPerRow:self.img->width*sizeof(u32int)];
 		qunlock(&drawlk);
 
 		NSRect nr = NSMakeRect(r.min.x, r.min.y, Dx(r), Dy(r));
