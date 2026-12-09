@@ -132,12 +132,23 @@ static int	escopying;	/* escopy is drawing: src within its rectangle and clipr *
 static int	vc4;	/* VC4: emit puts vertices half a step out; depth bronze */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
 
-/* the context current, nested: memsync may come while it is */
+static void	pflush(void);
+static int	pending(void);
+static int	pendingon(Gimg*);
+
+/*
+ * The context current, nested: memsync may come while it is. Taking
+ * it draws what lines and polys wait (pflush), so that all else the
+ * GPU does comes after them.
+ */
 static void
 acq(void)
 {
-	if(ctxdepth++ == 0)
+	if(ctxdepth++ == 0){
 		glctxacquire();
+		if(pending())
+			pflush();
+	}
 }
 
 static void
@@ -951,6 +962,10 @@ winheld(Memimage *m)
 static void
 winfinish(void)
 {
+	if(pending()){
+		acq();
+		rel();
+	}
 	if(glpending){
 		acq();
 		glFinish();
@@ -985,6 +1000,10 @@ glsync(Memimage *m, Rectangle r, int mode)
 	Gimg *g;
 
 	g = m->data->hw;
+	if(pendingon(g)){
+		acq();	/* the lines and polys waiting are drawn first */
+		rel();
+	}
 	if(!samelayout(g, m) || !rectclip(&r, g->r))
 		r = g->r;	/* another view of the pixels: all of them */
 	if(g->win != nil && mode != Mread){
@@ -1856,6 +1875,294 @@ esclear(Gimg *g, Rectangle r, u32int v)
  * to the CPU. Fullsrc, so that x11's xdraw fills the X pixmap too.
  * And copies between images on the GPU (hwcopy).
  */
+/*
+ * Lines, polys and small fills (§8.2 point 4, tolerance tier "within
+ * one pixel"): a convex poly of one value that hides what is under it
+ * (S, or SoverD with an opaque src) is the same drawn once or many
+ * times, so those of one dst, value and clipping wait in one batch of
+ * triangles, drawn in one draw (pflush) when anything else is done
+ * with GL or the CPU's copy (acq, glsync, winfinish). The GPU decides
+ * coverage at pixel centres, as fillpoly does, but with fewer bits
+ * below the pixel and without fillpoly's rule that keeps a thin line
+ * a pixel on every row: pixels on edges may differ. Disc ends and
+ * fills (rectangles) are exact. Concave polys are left to memdraw.
+ */
+enum { Pmax = 3*4096 };	/* vertices a batch */
+
+static struct
+{
+	Gimg	*g;
+	int	dalpha;
+	u32int	rgba;
+	Rectangle	clip;	/* dst->clipr when they came */
+	Rectangle	bb;	/* what they cover */
+	Gv	*v;
+	int	n;
+	int	busy;	/* in pflush */
+} pb;
+
+static int	nobatch;	/* $devdrawglpoly=0: memdraw draws them */
+
+static int
+pending(void)
+{
+	return pb.n > 0 && !pb.busy;
+}
+
+static int
+pendingon(Gimg *g)
+{
+	return pending() && pb.g == g;
+}
+
+static void
+pflush(void)
+{
+	Gimg *g;
+	Dprog *d;
+	Rectangle rr;
+	u32int c;
+	GLenum k;
+
+	if(!pending())
+		return;
+	pb.busy = 1;
+	acq();
+	g = pb.g;
+	gpuready(g);
+	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+	if(!es)
+		glDrawBuffer(GL_COLOR_ATTACHMENT0);
+	d = &dprog;
+	glUseProgram(d->p);
+	glActiveTexture(GL_TEXTURE2);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glUniform1f(d->dread, 0);
+	glUniform1f(d->dalpha, pb.dalpha);
+	glUniform2f(d->dmin, g->r.min.x, g->r.min.y);
+	glUniform1f(d->op, S);
+	glUniform1f(d->smode, 0);
+	c = pb.rgba;
+	glUniform4f(d->scol, c>>24, (c>>16)&0xFF, (c>>8)&0xFF, c&0xFF);
+	glUniform1f(d->mmode, 0);
+	glUniform1f(d->mval, 255);
+	rr = rectsubpt(pb.clip, g->r.min);
+	glViewport(0, 0, Dx(g->r), Dy(g->r));
+	glScissor(rr.min.x, rr.min.y, Dx(rr), Dy(rr));
+	glDisable(GL_BLEND);
+	glDisable(GL_DEPTH_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, pb.dalpha ? GL_TRUE : GL_FALSE);
+	if(!es)
+		glBindVertexArray(vao);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, pb.n*sizeof(Gv), pb.v, GL_STREAM_DRAW);
+	glDrawArrays(GL_TRIANGLES, 0, pb.n);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if((k = glGetError()) != GL_NO_ERROR)
+		fprint(2, "devdraw: gl error %#x drawing lines and polys\n", k);
+	if(g->win != nil){
+		glFlush();
+		glpending = 1;
+	}
+	gpuwrote(g, pb.bb);
+	pb.n = 0;
+	pb.g = nil;
+	rel();
+	pb.busy = 0;
+}
+
+/*
+ * Ready to take n more vertices of value rgba (memdraw's, of src) for
+ * dst: 0 when it cannot (memdraw draws it). Another dst, value or
+ * clipping first draws those waiting.
+ */
+static Gimg*
+pbatch(Memimage *dst, Memimage *src, int op, int n)
+{
+	Gimg *g;
+	GLenum f = 0, t = 0;
+	u32int rgba;
+	int alpha;
+
+	if(!on || nobatch || nohwgen || dprog.p == 0)
+		return nil;
+	g = dst->data->hw;
+	if(g == nil || g->kind != -1 || !samelayout(g, dst) || !pixfmt(dst->chan, &f, &t, &alpha))
+		return nil;
+	if(!(src->flags&Frepl) || Dx(src->r) != 1 || Dy(src->r) != 1 || src->data == dst->data)
+		return nil;
+	if(Dx(dst->clipr) > vmax || Dy(dst->clipr) > vmax || !rectinrect(dst->clipr, g->r))
+		return nil;
+	memsync(src, src->r, Mread);
+	rgba = _imgtorgba(src, pixelbits(src, src->r.min));
+	if(op != S && !(op == SoverD && (rgba&0xFF) == 0xFF))
+		return nil;
+	if(n > Pmax)
+		return nil;
+	if(pb.n > 0 && (pb.g != g || pb.rgba != rgba || !eqrect(pb.clip, dst->clipr) || pb.n+n > Pmax))
+		pflush();
+	if(pb.v == nil && (pb.v = mallocz(Pmax*sizeof(Gv), 1)) == nil)
+		return nil;
+	if(pb.n == 0){
+		pb.g = g;
+		pb.dalpha = alpha;
+		pb.rgba = rgba;
+		pb.clip = dst->clipr;
+		pb.bb = Rect(0, 0, 0, 0);
+	}
+	return g;
+}
+
+/* a vertex at x, y in dst's coordinates, pixels (centres at +0.5) */
+static void
+pvert(Gimg *g, double x, double y)
+{
+	Gv *v;
+
+	v = &pb.v[pb.n++];
+	v->pos[0] = 2*(x - g->r.min.x)/Dx(g->r) - 1;
+	v->pos[1] = 2*(y - g->r.min.y)/Dy(g->r) - 1;
+	v->pos[2] = 0;
+	v->pos[3] = 1;
+}
+
+static void
+pcover(Rectangle r)
+{
+	if(!rectclip(&r, pb.clip))
+		return;
+	if(rempty(pb.bb))
+		pb.bb = r;
+	else
+		combinerect(&pb.bb, r);
+}
+
+static void
+prect(Gimg *g, Rectangle r)
+{
+	pvert(g, r.min.x, r.min.y);
+	pvert(g, r.max.x, r.min.y);
+	pvert(g, r.min.x, r.max.y);
+	pvert(g, r.max.x, r.min.y);
+	pvert(g, r.max.x, r.max.y);
+	pvert(g, r.min.x, r.max.y);
+	pcover(r);
+}
+
+/* memfillpolyhook: a convex poly, as a fan */
+static int
+glfillpoly(Memimage *dst, Point *vert, int nvert, int wind, Memimage *src, int fixshift, int op)
+{
+	Gimg *g;
+	vlong cr;
+	int i, sign, s1;
+	double f;
+	Point a, b, c;
+	Rectangle bb;
+
+	USED(wind);
+	if(nvert < 3)
+		return 0;
+	/* convex: every turn the same way (ignoring straight ones) */
+	sign = 0;
+	for(i=0; i<nvert; i++){
+		a = vert[i];
+		b = vert[(i+1)%nvert];
+		c = vert[(i+2)%nvert];
+		cr = (vlong)(b.x-a.x)*(c.y-b.y) - (vlong)(b.y-a.y)*(c.x-b.x);
+		if(cr == 0)
+			continue;
+		s1 = cr > 0 ? 1 : -1;
+		if(sign == 0)
+			sign = s1;
+		else if(s1 != sign)
+			return 0;
+	}
+	if(sign == 0)
+		return 0;	/* no area: memdraw's detail may still draw pixels */
+	/*
+	 * simple too: it turns once, not round and round as a star does;
+	 * then going round it x changes direction twice
+	 */
+	{
+		int d, d0, nch;
+
+		d0 = 0;
+		nch = 0;
+		for(i=0; i<=nvert; i++){
+			d = vert[(i+1)%nvert].x - vert[i%nvert].x;
+			d = d > 0 ? 1 : d < 0 ? -1 : 0;
+			if(d == 0)
+				continue;
+			if(d0 != 0 && d != d0)
+				nch++;
+			d0 = d;
+		}
+		if(nch > 2)	/* the first edge again closes the loop */
+			return 0;
+	}
+	if((g = pbatch(dst, src, op, 3*(nvert-2))) == nil)
+		return 0;
+	f = 1.0/(1<<fixshift);
+	bb = Rect(vert[0].x, vert[0].y, vert[0].x, vert[0].y);
+	for(i=1; i+1<nvert; i++){
+		pvert(g, vert[0].x*f, vert[0].y*f);
+		pvert(g, vert[i].x*f, vert[i].y*f);
+		pvert(g, vert[i+1].x*f, vert[i+1].y*f);
+	}
+	for(i=0; i<nvert; i++){
+		if(vert[i].x < bb.min.x) bb.min.x = vert[i].x;
+		if(vert[i].y < bb.min.y) bb.min.y = vert[i].y;
+		if(vert[i].x > bb.max.x) bb.max.x = vert[i].x;
+		if(vert[i].y > bb.max.y) bb.max.y = vert[i].y;
+	}
+	bb.min.x >>= fixshift;
+	bb.min.y >>= fixshift;
+	bb.max.x = (bb.max.x >> fixshift) + 1;
+	bb.max.y = (bb.max.y >> fixshift) + 1;
+	pcover(bb);
+	return 1;
+}
+
+/* memdischook: a line's disc end, the brush's rows of set pixels (exact) */
+static int
+gldisc(Memimage *dst, Rectangle r, Memimage *brush, Memimage *src, int op)
+{
+	Gimg *g;
+	uchar *b;
+	int x, y, x0, n;
+
+	if(op != SoverD || brush->depth != 1)
+		return 0;	/* under S the brush's clear pixels are zeroed */
+	n = 0;
+	for(y=0; y<Dy(r); y++){
+		b = byteaddr(brush, Pt(0, y));
+		for(x=0; x<Dx(r); x++)
+			if((b[x>>3]>>(7-(x&7)) & 1) && (x == 0 || !(b[(x-1)>>3]>>(7-((x-1)&7)) & 1)))
+				n++;
+	}
+	if((g = pbatch(dst, src, op, 6*n)) == nil)
+		return 0;
+	for(y=0; y<Dy(r); y++){
+		b = byteaddr(brush, Pt(0, y));
+		x0 = -1;
+		for(x=0; x<=Dx(r); x++){
+			if(x < Dx(r) && (b[x>>3]>>(7-(x&7)) & 1)){
+				if(x0 < 0)
+					x0 = x;
+			}else if(x0 >= 0){
+				prect(g, Rect(r.min.x+x0, r.min.y+y, r.min.x+x, r.min.y+y+1));
+				x0 = -1;
+			}
+		}
+	}
+	return 1;
+}
+
 int
 hwdraw(Memdrawparam *par)
 {
@@ -1886,8 +2193,14 @@ hwdraw(Memdrawparam *par)
 	if((cleartex == nil && !es) || g->win != nil)
 		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	r = par->r;
-	if(Dx(r)*Dy(r) < hwgenmin && !rectinrect(g->cpudirty, r))
-		return 0;	/* a span of a line or poly: as hwgen's */
+	if(Dx(r)*Dy(r) < hwgenmin && !rectinrect(g->cpudirty, r)){
+		/* a span of a line or poly, or another small fill: batched */
+		if(pbatch(dst, par->src, par->op, 6) != nil){
+			prect(g, r);
+			return 1;
+		}
+		return 0;
+	}
 	pixfmt(dst->chan, &f, &t, &alpha);
 	acq();
 	if(rectinrect(g->cpudirty, r))
@@ -2701,6 +3014,10 @@ glinit(void)
 
 	memsynchook = glsync;
 	memfreehook = glfree;
+	memfillpolyhook = glfillpoly;
+	memdischook = gldisc;
+	if((mn = getenv("devdrawglpoly")) != nil && atoi(mn) == 0)
+		nobatch = 1;
 	glwinfinish = winfinish;
 	glwinheld = winheld;
 	if(s != nil && strstr(s, "nowin") != nil)

@@ -16,6 +16,13 @@ void	(*memfreehook)(Memdata*);
  */
 int	(*memputshook)(Memimage*);
 
+/*
+ * A back end that draws a poly or a line's disc end itself (a GPU):
+ * 1 when it took it. vert are in 1/2^fixshift of a pixel.
+ */
+int	(*memfillpolyhook)(Memimage*, Point*, int, int, Memimage*, int, int);
+int	(*memdischook)(Memimage*, Rectangle, Memimage*, Memimage*, int);
+
 int
 memputs(Memimage *i)
 {

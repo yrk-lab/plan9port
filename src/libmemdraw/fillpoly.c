@@ -172,6 +172,9 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 
 	if(nvert == 0)
 		return;
+	if(dst->data->hw != nil && memfillpolyhook != nil
+	&& memfillpolyhook(dst, vert, nvert, w, src, fixshift, op))
+		return;
 	memsync(dst, dst->clipr, Mwrite);
 	memsync(src, src->r, Mread);
 

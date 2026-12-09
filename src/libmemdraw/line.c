@@ -275,11 +275,15 @@ discend(Point p, int radius, Memimage *dst, Memimage *src, Point dsrc, int op)
 		r.min.y = p.y - radius;
 		r.max.x = p.x + radius+1;
 		r.max.y = p.y + radius+1;
+		if(dst->data->hw != nil && memdischook != nil && memdischook(dst, r, disc, src, op))
+			return;
 		if(op == SoverD && disc->depth == 1 && _memfillfast(dst, src, op)){
 			/* the brush's set pixels, a run at a time (fillpoly.c); not
 			 * under S, which zeroes those it leaves out */
 			int x, y, x0;
 			uchar *b;
+
+			memsync(dst, r, Mwrite);
 
 			for(y=0; y<Dy(r); y++){
 				b = byteaddr(disc, Pt(0, y));
@@ -348,8 +352,7 @@ _memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius,
 	Rectangle oclipr, r;
 	Point q, pts[10], *pp, d;
 
-	memsync(dst, clipr, Mwrite);
-	memsync(src, src->r, Mread);
+	/* no memsync: what follows draws through memdraw or syncs itself */
 	if(radius < 0)
 		return;
 	if(rectclip(&clipr, dst->r) == 0)
