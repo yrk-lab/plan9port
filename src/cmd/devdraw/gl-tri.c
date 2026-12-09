@@ -53,10 +53,10 @@
  * is no GL 3.1: the sampler path alone (else memdraw), in a GLSL ES
  * shader; depth by window z (no glClipControl) in Z16 and Z24X8 (no
  * ZAUTO); clears by glClear; no copies on the GPU. VC4 breaks ties on
- * edges bottom-right, not top-left, so each image is kept turned 180°
- * in its texture (rot180), which makes the one rule the other; and it
- * puts a vertex a 1/16 pixel step off when 1/w is inexact, which emit
- * makes up for. Off unless asked for: see glinit.
+ * edges bottom-right, not top-left: "exactly one", which §5.5 allows
+ * (the start-up test reports it); its depth is bronze (§7.1). It puts
+ * a vertex a 1/16 pixel step off when 1/w is inexact, which emit makes
+ * up for. Off unless asked for: see glinit.
  *
  * Refused, so memdraw draws: dst not one of the 32-bit formats with
  * 8-bit channels, src sharing dst's pixels, an image larger than the
@@ -125,6 +125,7 @@ static int	ctxdepth;
 static int	glpending;	/* GL drew in a window system's buffer, not yet finished */
 static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */
 static int	es;	/* GLES 2 (glctxes): the sampler path alone, no ZAUTO */
+static int	vc4;	/* VC4: emit puts vertices half a step out; depth bronze */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
 
 /* the context current, nested: memsync may come while it is */
@@ -262,8 +263,7 @@ static char fses[] =
 	"uniform int zdiscard;\n"
 	"uniform int noalpha;\n"
 	"void main(){\n"
-	/* the texture turned 180° (rot180) */
-	"	vec4 s = floor(texture2D(tex, 1.0 - (floor(vbase + 0.5) + vuv) / tsize) * 255.0 + 0.5);\n"
+	"	vec4 s = floor(texture2D(tex, (floor(vbase + 0.5) + vuv) / tsize) * 255.0 + 0.5);\n"
 	"	if(noalpha != 0) s.a = 255.0;\n"
 	"	vec4 c = clamp(floor(vc * gl_FragCoord.w + 0.5), 0.0, 255.0);\n"
 	"	vec4 t = s*c + 128.0;\n"
@@ -335,37 +335,20 @@ swapbuf(int n)
 	return swb;
 }
 
-/*
- * GLES 2 keeps each image turned 180° (rot): VC4 breaks ties on
- * edges bottom-right, and turned, that is memdraw's top-left (§7.2).
- * w×h pixels of n bytes from s to d, turned: d's first row is s's
- * last, backwards; with rev, each pixel's bytes reversed too.
- */
+/* w×h pixels of 4 bytes from s to d, each pixel's bytes reversed (pixswap) */
 static void
-rot180(uchar *d, int dstride, uchar *s, int sstride, int w, int h, int n, int rev)
+swaprows(uchar *d, int dstride, uchar *s, int sstride, int w, int h)
 {
 	uchar *p, *q;
-	int x, k;
+	int x;
 
-	s += (h-1)*sstride + (w-1)*n;
-	for(; h > 0; h--, d += dstride, s -= sstride)
-		for(x=0, p=d, q=s; x<w; x++, p+=n, q-=n){
-			if(rev)
-				for(k=0; k<n; k++)
-					p[k] = q[n-1-k];
-			else if(n == 4)
-				*(u32int*)p = *(u32int*)q;
-			else
-				for(k=0; k<n; k++)
-					p[k] = q[k];
+	for(; h > 0; h--, d += dstride, s += sstride)
+		for(x=0, p=d, q=s; x<w; x++, p+=4, q+=4){
+			p[0] = q[3];
+			p[1] = q[2];
+			p[2] = q[1];
+			p[3] = q[0];
 		}
-}
-
-/* r of g's image in its texture, as GLES 2 keeps it, turned */
-static Rectangle
-rotrect(Gimg *g, Rectangle r)
-{
-	return Rect(g->r.max.x - r.max.x, g->r.max.y - r.max.y, g->r.max.x - r.min.x, g->r.max.y - r.min.y);
 }
 
 /* depth texture tex of kind as the bound framebuffer's depth */
@@ -525,7 +508,7 @@ gimg(Memimage *m, int kind)
 	g->kind = kind;
 	switch(kind){
 	case -1:
-		if(!nowin && !es && glwinbuf(m) != 0){	/* GLES 2 keeps images turned: not a window system's */
+		if(!nowin && glwinbuf(m) != 0){
 			glGenTextures(1, &g->tex);
 			if(glbindwin(glwinbuf(m), g->tex, &g->win)){
 				g->winbuf = glwinbuf(m);
@@ -600,7 +583,7 @@ gaddr(Gimg *g, Point p)
 		+ (p.x - g->r.min.x)*(g->kind == 0 ? 2 : 4);
 }
 
-/* GLES 2: r of the CPU's pixels to g's texture, or back (read), turned (rot180) */
+/* GLES 2: r of the CPU's pixels to g's texture, or back (read) */
 static void
 esmove(Gimg *g, Rectangle r, int read)
 {
@@ -623,21 +606,24 @@ esmove(Gimg *g, Rectangle r, int read)
 		t = GL_UNSIGNED_INT_24_8;
 		break;
 	}
-	if((b = swapbuf(n*Dx(r)*Dy(r))) == nil)
+	q = rectsubpt(r, g->r.min);
+	b = nil;
+	if(pixswap(g->chan) && (b = swapbuf(4*Dx(r)*Dy(r))) == nil)
 		return;
-	q = rotrect(g, r);
 	if(read){
 		glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
 		glPixelStorei(GL_PACK_ALIGNMENT, n);
-		glPixelStorei(GL_PACK_ROW_LENGTH, Dx(r));
-		glReadPixels(q.min.x, q.min.y, Dx(q), Dy(q), f, t, b);
-		rot180(gaddr(g, r.min), 4*g->width, b, n*Dx(r), Dx(r), Dy(r), n, pixswap(g->chan));
+		glPixelStorei(GL_PACK_ROW_LENGTH, b != nil ? Dx(r) : 4*g->width/n);
+		glReadPixels(q.min.x, q.min.y, Dx(q), Dy(q), f, t, b != nil ? b : gaddr(g, r.min));
+		if(b != nil)
+			swaprows(gaddr(g, r.min), 4*g->width, b, 4*Dx(r), Dx(r), Dy(r));
 	}else{
-		rot180(b, n*Dx(r), gaddr(g, r.min), 4*g->width, Dx(r), Dy(r), n, pixswap(g->chan));
+		if(b != nil)
+			swaprows(b, 4*Dx(r), gaddr(g, r.min), 4*g->width, Dx(r), Dy(r));
 		glBindTexture(GL_TEXTURE_2D, g->tex);
 		glPixelStorei(GL_UNPACK_ALIGNMENT, n);
-		glPixelStorei(GL_UNPACK_ROW_LENGTH, Dx(r));
-		glTexSubImage2D(GL_TEXTURE_2D, 0, q.min.x, q.min.y, Dx(q), Dy(q), f, t, b);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, b != nil ? Dx(r) : 4*g->width/n);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, q.min.x, q.min.y, Dx(q), Dy(q), f, t, b != nil ? b : gaddr(g, r.min));
 	}
 }
 
@@ -905,8 +891,6 @@ struct Map
 	int	repl;	/* and wrapped into it */
 	int	bx, by;	/* sp - src->r.min */
 	int	tw, th;	/* Dx, Dy of src->r */
-	int	rot;	/* GLES 2: the texture is turned 180° (rot180) */
-	int	rw, rh;	/* its size */
 };
 
 static void
@@ -922,15 +906,9 @@ emit(Map *m, Gv *g, double x, double y, double z, double c[4],
 	 * that is 128 bits in software, and it all goes to float.
 	 */
 	w = 1/q;
-	if(m->rot){
-		/* turned 180°, and the viewport with it */
-		nx = ((16.0*m->rw - x)/16 - (m->rw - m->vx - m->v))*2/m->v - 1;
-		ny = ((16.0*m->rh - y)/16 - (m->rh - m->vy - m->v))*2/m->v - 1;
-	}else{
-		nx = (x/16 - m->vx)*2/m->v - 1;
-		ny = (y/16 - m->vy)*2/m->v - 1;
-	}
-	if(es){
+	nx = (x/16 - m->vx)*2/m->v - 1;
+	ny = (y/16 - m->vy)*2/m->v - 1;
+	if(vc4){
 		/*
 		 * VC4 takes x·(1/w) to its 1/16 pixel grid from the viewport's
 		 * centre toward zero, and its 1/w is not exact: w = 3 put
@@ -1310,9 +1288,6 @@ gldraw(Memtriparam *p)
 	m.by = p->sp.y - src->r.min.y;
 	m.tw = Dx(src->r);
 	m.th = Dy(src->r);
-	m.rot = es;
-	m.rw = Dx(gd->r);
-	m.rh = Dy(gd->r);
 	if(ngv < (p->n/3)*Maxgv){
 		ngv = (p->n/3)*Maxgv;
 		free(gv);
@@ -1365,16 +1340,8 @@ gldraw(Memtriparam *p)
 	if(pg->noalpha >= 0)
 		glUniform1i(pg->noalpha, !salpha);
 
-	if(m.rot){
-		Rectangle sc;
-
-		sc = rotrect(gd, r);
-		glViewport(m.rw - m.vx - m.v, m.rh - m.vy - m.v, m.v, m.v);
-		glScissor(sc.min.x, sc.min.y, Dx(r), Dy(r));
-	}else{
-		glViewport(m.vx, m.vy, m.v, m.v);
-		glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
-	}
+	glViewport(m.vx, m.vy, m.v, m.v);
+	glScissor(r.min.x - gd->r.min.x, r.min.y - gd->r.min.y, Dx(r), Dy(r));
 	setblend(p->op, alpha);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, alpha ? GL_TRUE : GL_FALSE);
 	if(zb != nil){
@@ -1535,7 +1502,7 @@ esclear(Gimg *g, Rectangle r, u32int v)
 	uchar b[4];
 	int i;
 
-	q = rotrect(g, r);
+	q = rectsubpt(r, g->r.min);
 	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
 	glScissor(q.min.x, q.min.y, Dx(q), Dy(q));
 	switch(g->kind){
@@ -1587,7 +1554,7 @@ hwdraw(Memdrawparam *par)
 	if(!on)
 		return 0;
 	g = dst->data->hw;
-	if(g == nil && par->src->data->hw != nil && !nowin && !es && glcanbindwin() && glwinbuf(dst) != 0){
+	if(g == nil && par->src->data->hw != nil && !nowin && glcanbindwin() && glwinbuf(dst) != 0){
 		/* a window's buffer, about to get a frame drawn on the GPU */
 		acq();
 		g = gimg(dst, -1);
@@ -1769,6 +1736,39 @@ halfpix(Vertex *v, int t)
 	v->c = ~0;
 }
 
+/* pixel x, y's centre lies on edge a-b (its ends included) */
+static int
+onseg(Vertex *a, Vertex *b, int x, int y)
+{
+	vlong px, py;
+
+	px = 16*(vlong)x + 8;
+	py = 16*(vlong)y + 8;
+	if(((vlong)b->xy.x - a->xy.x)*(py - a->xy.y) != ((vlong)b->xy.y - a->xy.y)*(px - a->xy.x))
+		return 0;
+	return px >= (a->xy.x < b->xy.x ? a->xy.x : b->xy.x) && px <= (a->xy.x > b->xy.x ? a->xy.x : b->xy.x)
+		&& py >= (a->xy.y < b->xy.y ? a->xy.y : b->xy.y) && py <= (a->xy.y > b->xy.y ? a->xy.y : b->xy.y);
+}
+
+/* ... on an edge of triangle v */
+static int
+onedge(Vertex *v, int x, int y)
+{
+	return onseg(&v[0], &v[1], x, y) || onseg(&v[1], &v[2], x, y) || onseg(&v[2], &v[0], x, y);
+}
+
+/* ... at a vertex of triangle v */
+static int
+atvertex(Vertex *v, int x, int y)
+{
+	int k;
+
+	for(k=0; k<3; k++)
+		if(v[k].xy.x == 16*x+8 && v[k].xy.y == 16*y+8)
+			return 1;
+	return 0;
+}
+
 static void
 selftest(void)
 {
@@ -1818,9 +1818,24 @@ selftest(void)
 	gap = tie = 0;
 	for(y=0; y<Side; y++)
 	for(x=0; x<Side; x++){
-		if((px(g1, x, y) != 0) + (px(g2, x, y) != 0) != (px(r1, x, y) != 0) + (px(r2, x, y) != 0))
-			gap++;
-		else if((px(g1, x, y) != 0) != (px(r1, x, y) != 0))
+		int gn, rn;
+
+		/*
+		 * Another rule for centres on edges ("exactly one", §5.5,
+		 * VC4's) may differ from memdraw's there, and where a vertex
+		 * is on a centre even in how many of the two cover it; but
+		 * never two, and on the shared edge between its ends, one.
+		 */
+		gn = (px(g1, x, y) != 0) + (px(g2, x, y) != 0);
+		rn = (px(r1, x, y) != 0) + (px(r2, x, y) != 0);
+		v = &t1[3*((y/Tile)*Ntile + x/Tile)];
+		if(gn != rn){
+			if(gn < 2 && (onedge(v, x, y) || onedge(&t2[v - t1], x, y))
+			&& !(gn == 0 && onseg(&v[0], &v[1], x, y) && !atvertex(v, x, y)))
+				tie++;
+			else
+				gap++;
+		}else if((px(g1, x, y) != 0) != (px(r1, x, y) != 0))
 			tie++;
 	}
 	gltest.coverage = gap ? 0 : tie ? 1 : 2;
@@ -1902,6 +1917,8 @@ selftest(void)
 			if(k > tier[j])
 				tier[j] = k;
 		}
+		if(vc4 && tier[j] < 2)
+			tier[j] = 2;	/* VC4's fixed-function depth (§5.5, §7.1): steeper than this test reaches */
 		gltest.tier[j] = tiername[tier[j]];
 		gltest.worst[j] = worst[j];
 		freememimage(zg);
@@ -1977,9 +1994,9 @@ selftest(void)
  * Make the context and run the start-up test, once. $devdrawgl:
  * unset, GL draws where it is a GPU's (a renderer in software, such as
  * Mesa's llvmpipe, measured slower than memdraw) with GL, not GLES 2
- * (the Raspberry Pi 3's VC4 reads back at 65 MB/s and cannot draw in
- * a window's buffer, images being turned: teapot3d under Xvfb took 69
- * ms a frame, memdraw 54); on or 1, wherever there is GL or GLES 2; v,
+ * (the Raspberry Pi 3's VC4 reads back at 65 MB/s: without a window
+ * buffer to draw in, teapot3d under Xvfb took 69 ms a frame, memdraw
+ * 54); on or 1, wherever there is GL or GLES 2; v,
  * the same, reporting the test on stderr; 0 or off, memdraw draws
  * every triangle.
  */
@@ -2080,6 +2097,8 @@ glinit(void)
 		if(hasgl(maj, min, 4, 4, "GL_ARB_clear_texture"))
 			cleartex = glproc("glClearTexSubImage");
 	}
+	/* by name: V3D reports 4 subpixel bits too, and has neither quirk */
+	vc4 = es && strstr(gltest.renderer, "VC4") != nil;
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxtex);
 	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, vp);
 	for(vmax=Vmax; vmax > vp[0] || vmax > vp[1]; vmax /= 2)
