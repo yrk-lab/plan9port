@@ -932,7 +932,8 @@ alphacalc2810(Buffer bdst, Buffer bsrc, Buffer bmask, int dx, int grey, int op)
 				bsrc.rgba++;
 				bdst.rgba++;
 				bmask.alpha += bmask.delta;
-				bdst.alpha += bdst.delta;
+				if(bdst.alpha != &ones)	/* XRGB32: not past ones (was a read of what follows it) */
+					bdst.alpha += bdst.delta;
 				continue;
 			}
 			*bdst.red = CALC11(fs, *bsrc.red, t);
@@ -994,7 +995,8 @@ alphacalc3679(Buffer bdst, Buffer bsrc, Buffer bmask, int dx, int grey, int op)
 				bdst.rgba++;
 				bsrc.alpha += sadelta;
 				bmask.alpha += bmask.delta;
-				bdst.alpha += bdst.delta;
+				if(bdst.alpha != &ones)
+					bdst.alpha += bdst.delta;
 				continue;
 			}
 			*bdst.red = CALC12(fs, *bsrc.red, fd, *bdst.red, t);

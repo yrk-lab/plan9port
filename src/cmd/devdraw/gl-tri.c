@@ -73,6 +73,8 @@ enum
 {
 	Vmax	= 16384,	/* largest viewport used: x, y exact in float */
 	Nz	= 3,	/* depth formats: Z16, Z24X8, ZAUTO */
+	Kgrey	= Nz,	/* Gimg kind: a mask's 8-bit values (GREY1 to GREY8), never drawn on */
+	GLluminance	= 0x1909,	/* GL_LUMINANCE: GLES 2's one-channel texture, not in core GL */
 };
 
 typedef struct Gv Gv;
@@ -93,7 +95,7 @@ struct Gimg
 	u32int	chan;
 	int	width;	/* of the image, words */
 	uchar	*addr;	/* byteaddr of r.min */
-	int	kind;	/* -1 colour, else the depth format, 0 to Nz-1 */
+	int	kind;	/* -1 colour, the depth format 0 to Nz-1, or Kgrey */
 	GLuint	tex, fbo;	/* fbo: tex alone, to clear and read back */
 	Rectangle	cpudirty, gpudirty;
 	Rectangle	cpuvalid;	/* within gpudirty, read back all the same (glsync) */
@@ -274,6 +276,113 @@ static char fses[] =
 	"	gl_FragColor = t / 255.0;\n"
 	"}\n";
 
+/*
+ * 'd' on the GPU (hwgen): memdraw's arithmetic for every op, exactly
+ * (CALC11 and CALC12 in float, exact below 2^24), on src, mask and a
+ * copy of dst's pixels (dtex), as libmemdraw's alphacalc functions.
+ * Values 0..255; positions in image coordinates, the pixel's top left.
+ */
+static char dvs[] =
+	"IN vec4 pos;\n"
+	"void main(){ gl_Position = pos; }\n";
+
+static char dfs[] =
+	"uniform vec2 dmin;\n"	/* the image point at the framebuffer's (0, 0) */
+	"uniform float op;\n"
+	"uniform float smode, srepl, salpha;\n"	/* smode 0: scol */
+	"uniform vec4 scol, sr;\n"	/* sr: src->r */
+	"uniform vec2 sdelta, sorg, ssize;\n"	/* src point = p + sdelta; its texture's origin and size */
+	"uniform sampler2D stex;\n"
+	"uniform float mmode, mrepl, mval;\n"	/* mmode 0: mval; 1: the texture's alpha; 2: its grey */
+	"uniform vec4 mr;\n"
+	"uniform vec2 mdelta, morg, msize;\n"
+	"uniform sampler2D mtex;\n"
+	"uniform float dread, dalpha;\n"
+	"uniform vec2 dorg, dsize;\n"
+	"uniform sampler2D dtex;\n"
+	"float wrap(float a, float n){\n"
+	"	float r = a - n*floor(a/n);\n"
+	"	if(r < 0.0) r += n; else if(r >= n) r -= n;\n"
+	"	return r;\n"
+	"}\n"
+	"vec2 wrap2(vec2 q, vec4 r){ return r.xy + vec2(wrap(q.x - r.x, r.z - r.x), wrap(q.y - r.y, r.w - r.y)); }\n"
+	"vec4 fetch(sampler2D t, vec2 q, vec2 org, vec2 size){\n"
+	"	return floor(TEX(t, (q - org + 0.5) / size) * 255.0 + 0.5);\n"
+	"}\n"
+	"float c11(float a, float v){ float t = a*v + 128.0; return floor((t + floor(t/256.0))/256.0); }\n"
+	"vec4 c11v(float a, vec4 v){ vec4 t = a*v + 128.0; return floor((t + floor(t/256.0))/256.0); }\n"
+	"vec4 c12v(float a1, vec4 v1, float a2, vec4 v2){ vec4 t = a1*v1 + a2*v2 + 128.0; return floor((t + floor(t/256.0))/256.0); }\n"
+	"void main(){\n"
+	"	vec2 p = floor(gl_FragCoord.xy) + dmin;\n"
+	"	vec4 s, d, o;\n"
+	"	float ma, sa, da, fs, fd;\n"
+	"	if(smode < 0.5) s = scol;\n"
+	"	else{\n"
+	"		vec2 q = p + sdelta;\n"
+	"		if(srepl > 0.5) q = wrap2(q, sr);\n"
+	"		s = fetch(stex, q, sorg, ssize);\n"
+	"		if(salpha < 0.5) s.a = 255.0;\n"
+	"	}\n"
+	"	if(mmode < 0.5) ma = mval;\n"
+	"	else{\n"
+	"		vec2 q = p + mdelta;\n"
+	"		if(mrepl > 0.5) q = wrap2(q, mr);\n"
+	"		vec4 m = fetch(mtex, q, morg, msize);\n"
+	"		ma = mmode < 1.5 ? m.a : m.r;\n"
+	"	}\n"
+	"	d = dread > 0.5 ? fetch(dtex, p, dorg, dsize) : vec4(0.0);\n"
+	"	sa = s.a;\n"
+	"	da = dalpha > 0.5 ? d.a : 255.0;\n"
+	"	d.a = da;\n"
+	"	if(op < 0.5)\n"	/* Clear */
+	"		o = vec4(0.0);\n"
+	"	else if(op == 1.0 || op == 4.0){\n"	/* DoutS, DinS */
+	"		fd = c11(sa, ma);\n"
+	"		if(op == 1.0) fd = 255.0 - fd;\n"
+	"		o = c11v(fd, d);\n"
+	"	}else if(op == 2.0 || op == 8.0 || op == 10.0){\n"	/* SoutD, SinD, S */
+	"		if(op == 2.0) da = 255.0 - da;\n"
+	"		fs = ma;\n"
+	"		if(op != 10.0) fs = c11(fs, da);\n"
+	"		o = c11v(fs, s);\n"
+	"	}else if(op == 11.0){\n"	/* SoverD */
+	"		fd = 255.0 - c11(sa, ma);\n"
+	"		o = c12v(ma, s, fd, d);\n"
+	"	}else{\n"	/* SxorD, DatopS, DoverS, SatopD */
+	"		fs = op == 9.0 ? c11(ma, da) : c11(ma, 255.0 - da);\n"
+	"		if(op == 7.0) fd = 255.0;\n"
+	"		else{\n"
+	"			fd = c11(sa, ma);\n"
+	"			if(op != 6.0) fd = 255.0 - fd;\n"
+	"		}\n"
+	"		o = c12v(fs, s, fd, d);\n"
+	"	}\n"
+	/* as memdraw stores bytes: colour over alpha (not premultiplied) wraps */
+	"	o -= 256.0*floor(o / 256.0);\n"
+	"	OUT = o / 255.0;\n"
+	"}\n";
+
+typedef struct Dprog Dprog;
+struct Dprog
+{
+	GLuint	p;
+	GLint	dmin, op, smode, srepl, salpha, scol, sr, sdelta, sorg, ssize, stex;
+	GLint	mmode, mrepl, mval, mr, mdelta, morg, msize, mtex;
+	GLint	dread, dalpha, dorg, dsize, dtex;
+};
+static Dprog	dprog;
+static GLuint	dcopy[2];	/* dst's pixels for the shader: [dst has alpha] */
+static int	dcw[2], dch[2];
+static int	nohwgen;	/* hwgen failed: memdraw draws 'd' */
+/*
+ * Smaller 'd's are left to memdraw, on the rows glsync reads back:
+ * on a tiler (V3D, VC4) each draw that copies dst flushes the tiles,
+ * and text, a 'd' a glyph, took 19 ms a frame on the Pi 5 against
+ * 14 (teapot3d's stats). $devdrawglmin sets it (0: every 'd').
+ */
+static int	hwgenmin = 64*64;
+static int	hwgen(Memdrawparam*, Gimg*);
+
 /* how a Memimage's pixels go to and from GL: 32 bits, 8-bit channels */
 static int
 pixfmt(u32int chan, GLenum *f, GLenum *t, int *alpha)
@@ -437,6 +546,43 @@ mkprog(Prog *g, int repl, int smooth, int sampler)
 	return 1;
 }
 
+static int
+mkdprog(void)
+{
+	char *vdefs, *fdefs;
+	GLuint v, f;
+	GLint ok;
+	Dprog *g;
+
+	g = &dprog;
+	if(es){
+		vdefs = "#define IN attribute\n";
+		fdefs = "precision highp float;\n#define TEX texture2D\n#define OUT gl_FragColor\n";
+	}else{
+		vdefs = "#define IN in\n";
+		fdefs = "#define TEX texture\n#define OUT dout\nout vec4 dout;\n";
+	}
+	if((v = shader(GL_VERTEX_SHADER, vdefs, dvs)) == 0 || (f = shader(GL_FRAGMENT_SHADER, fdefs, dfs)) == 0)
+		return 0;
+	g->p = glCreateProgram();
+	glAttachShader(g->p, v);
+	glAttachShader(g->p, f);
+	glBindAttribLocation(g->p, 0, "pos");
+	if(!es)
+		glBindFragDataLocation(g->p, 0, "dout");
+	glLinkProgram(g->p);
+	glGetProgramiv(g->p, GL_LINK_STATUS, &ok);
+	if(!ok)
+		return 0;
+#define U(x) g->x = glGetUniformLocation(g->p, #x)
+	U(dmin); U(op);
+	U(smode); U(srepl); U(salpha); U(scol); U(sr); U(sdelta); U(sorg); U(ssize); U(stex);
+	U(mmode); U(mrepl); U(mval); U(mr); U(mdelta); U(morg); U(msize); U(mtex);
+	U(dread); U(dalpha); U(dorg); U(dsize); U(dtex);
+#undef U
+	return 1;
+}
+
 static GLuint
 newtex(GLenum ifmt, int w, int h, GLenum f, GLenum t)
 {
@@ -497,6 +643,8 @@ gimg(Memimage *m, int kind)
 		return nil;
 	if(kind < 0 && !pixfmt(m->chan, &f, &t, &a))
 		return nil;
+	if(kind == Kgrey && m->chan != GREY1 && m->chan != GREY2 && m->chan != GREY4 && m->chan != GREY8)
+		return nil;
 	if(kind == 2 && es)
 		return nil;	/* no float depth in GLES 2 */
 	g = mallocz(sizeof *g, 1);
@@ -545,6 +693,11 @@ gimg(Memimage *m, int kind)
 			return nil;
 		}
 		break;
+	case Kgrey:
+		/* sampled, never drawn on: no framebuffer */
+		g->tex = es ? newtex(GLluminance, Dx(m->r), Dy(m->r), GLluminance, GL_UNSIGNED_BYTE)
+			: newtex(GL_R8, Dx(m->r), Dy(m->r), GL_RED, GL_UNSIGNED_BYTE);
+		goto Done;
 	}
 	glGenFramebuffers(1, &g->fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
@@ -567,6 +720,7 @@ gimg(Memimage *m, int kind)
 		free(g);
 		return nil;
 	}
+Done:
 	g->cpudirty = g->r;	/* nothing loaded yet */
 	if(g->win != nil){
 		g->cpudirty = Rect(0, 0, 0, 0);	/* the window system has every pixel */
@@ -629,6 +783,34 @@ esmove(Gimg *g, Rectangle r, int read)
 	}
 }
 
+/* a Kgrey texture's r from the CPU's GREY1 to GREY8 pixels: the 8-bit values memdraw's masks give */
+static void
+loadgrey(Gimg *g, Rectangle r)
+{
+	uchar *b, *row, *q;
+	int x, y, d, n, v, sh;
+
+	d = chantodepth(g->chan);
+	if((b = swapbuf(Dx(r)*Dy(r))) == nil)
+		return;
+	q = b;
+	for(y=r.min.y; y<r.max.y; y++){
+		row = g->addr + (y - g->r.min.y)*g->width*sizeof(u32int);
+		for(x=r.min.x; x<r.max.x; x++){
+			n = (x - g->r.min.x) + ((g->r.min.x*d) & 7)/d;	/* pixels from row's first byte */
+			v = row[n*d/8];
+			sh = 8 - d - (n*d & 7);
+			v = (v >> sh) & ((1<<d) - 1);
+			*q++ = d == 8 ? v : v*255/((1<<d) - 1);
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, g->tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, Dx(r));
+	glTexSubImage2D(GL_TEXTURE_2D, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, Dx(r), Dy(r),
+		es ? GLluminance : GL_RED, GL_UNSIGNED_BYTE, b);
+}
+
 /* load r of the CPU's pixels into g's texture */
 static void
 load(Gimg *g, Rectangle r)
@@ -640,6 +822,10 @@ load(Gimg *g, Rectangle r)
 
 	if(!rectclip(&r, g->r))
 		return;
+	if(g->kind == Kgrey){
+		loadgrey(g, r);
+		return;
+	}
 	if(es){
 		esmove(g, r, 0);
 		return;
@@ -1657,11 +1843,11 @@ hwdraw(Memdrawparam *par)
 		return 0;
 	if(hwcopy(par, g))
 		return 1;
-	if((cleartex == nil && !es) || g->win != nil)
-		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	m = Simplesrc|Fullsrc|Simplemask|Fullmask;
 	if((par->state&m) != m || (par->op != S && par->op != SoverD))
-		return 0;
+		return hwgen(par, g);
+	if((cleartex == nil && !es) || g->win != nil)
+		return 0;	/* x11's xdraw fills a window's pixmap itself */
 	r = par->r;
 	pixfmt(dst->chan, &f, &t, &alpha);
 	acq();
@@ -1677,6 +1863,243 @@ hwdraw(Memdrawparam *par)
 	rel();
 	gpuwrote(g, r);
 	return 1;
+}
+
+/*
+ * The texture to sample m from, for hwgen: colour (*mode 1, its alpha
+ * as a mask) or a mask's grey (2). Within its texture: what drawclip
+ * left of r, or, replicated, the rectangle it reaches within clipr.
+ */
+static Gimg*
+sampled(Memimage *m, Rectangle q, int *mode)
+{
+	Gimg *g;
+	GLenum f, t;
+	int a;
+
+	if(m->flags&Frepl){
+		if(!rectinrect(q, m->clipr))
+			return nil;
+	}
+	if(pixfmt(m->chan, &f, &t, &a)){
+		*mode = 1;
+		g = gimg(m, -1);
+	}else{
+		*mode = 2;
+		g = gimg(m, Kgrey);
+	}
+	if(g == nil || !samelayout(g, m) || g->win != nil)
+		return nil;
+	return g;
+}
+
+/* a texture of at least w×h for a copy of dst's pixels; a = dst has alpha */
+static GLuint
+dcopytex(int a, int w, int h)
+{
+	if(dcopy[a] != 0 && dcw[a] >= w && dch[a] >= h)
+		return dcopy[a];
+	if(dcopy[a] != 0)
+		glDeleteTextures(1, &dcopy[a]);
+	if(w < dcw[a])
+		w = dcw[a];
+	if(h < dch[a])
+		h = dch[a];
+	w = roundup(w);
+	h = roundup(h);
+	if(es)	/* GLES 2 copies only to components the framebuffer has: without alpha, RGB */
+		dcopy[a] = newtex(a ? GL_RGBA : GL_RGB, w, h, a ? GL_RGBA : GL_RGB, GL_UNSIGNED_BYTE);
+	else
+		dcopy[a] = newtex(GL_RGBA8, w, h, GL_RGBA, GL_UNSIGNED_BYTE);
+	dcw[a] = w;
+	dch[a] = h;
+	return dcopy[a];
+}
+
+static void
+nearest(GLuint tex, int alpha)
+{
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	if(!es && alpha)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+}
+
+/*
+ * Any 'd' to an image on the GPU (§8.2): src and mask as textures, or
+ * values when 1×1 replicated; dst copied first where the op reads it.
+ * Exactly memdraw's arithmetic (dfs). Not when src or mask is dst
+ * itself, or of a format GL does not hold (masks: GREY1 to GREY8, or
+ * a colour format's alpha).
+ */
+static int
+hwgen1(Memdrawparam *par, Gimg *gd)
+{
+	Memimage *dst, *src, *mask;
+	Gimg *gs, *gm;
+	Rectangle r, rr;
+	Dprog *g;
+	GLuint dt;
+	GLenum f = 0, t = 0;
+	Gv q[4];
+	u32int c;
+	int dalpha, salpha, smode, mmode, dread, op, i, k, mv;
+
+	dst = par->dst;
+	src = par->src;
+	mask = par->mask;
+	r = par->r;
+	op = par->op;
+	if(nohwgen || dprog.p == 0 || !pixfmt(dst->chan, &f, &t, &dalpha))
+		return 0;
+	if(op == D)
+		return 1;
+	if(src->data == dst->data || mask->data == dst->data)
+		return 0;	/* read while drawn */
+	if(Dx(r)*Dy(r) < hwgenmin)
+		return 0;
+	if(Dx(r) > vmax || Dy(r) > vmax)
+		return 0;
+
+	gs = nil;
+	salpha = 1;
+	if(par->state&Simplesrc)
+		smode = 0;
+	else{
+		if((gs = sampled(src, par->sr, &smode)) == nil || smode != 1)
+			return 0;
+		pixfmt(src->chan, &f, &t, &salpha);
+	}
+	gm = nil;
+	mv = 255;
+	if(par->state&Fullmask)
+		mmode = 0;
+	else if(par->state&Simplemask){
+		/* memdraw's mask value: alpha, or grey where there is none */
+		mmode = 0;
+		if(mask->chan == GREY1 || mask->chan == GREY2 || mask->chan == GREY4 || mask->chan == GREY8)
+			mv = par->mrgba >> 24;
+		else if(pixfmt(mask->chan, &f, &t, &i) && i)
+			mv = par->mrgba & 0xFF;
+		else
+			return 0;
+	}else{
+		if((gm = sampled(mask, par->mr, &mmode)) == nil)
+			return 0;
+		if(mmode == 1 && !(pixfmt(mask->chan, &f, &t, &i) && i))
+			return 0;	/* a colour mask without alpha: memdraw makes grey of it */
+	}
+	pixfmt(dst->chan, &f, &t, &dalpha);
+	dread = !(op == Clear || op == S || ((op == SinD || op == SoutD) && !dalpha));
+
+	gpuready(gd);
+	if(gs != nil)
+		gpuready(gs);
+	if(gm != nil)
+		gpuready(gm);
+	rr = rectsubpt(r, gd->r.min);
+	glBindFramebuffer(GL_FRAMEBUFFER, gd->fbo);
+	if(!es)
+		glDrawBuffer(GL_COLOR_ATTACHMENT0);
+	g = &dprog;
+	glUseProgram(g->p);
+	dt = 0;
+	if(dread){
+		glActiveTexture(GL_TEXTURE2);
+		dt = dcopytex(dalpha, Dx(r), Dy(r));
+		nearest(dt, 1);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, rr.min.x, rr.min.y, Dx(r), Dy(r));
+		glUniform1i(g->dtex, 2);
+		glUniform2f(g->dorg, r.min.x, r.min.y);
+		glUniform2f(g->dsize, dcw[dalpha], dch[dalpha]);
+	}
+	else{
+		/* no texture bound that is drawn on: a feedback loop, even unread */
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	glUniform1f(g->dread, dread);
+	glUniform1f(g->dalpha, dalpha);
+	glUniform2f(g->dmin, gd->r.min.x, gd->r.min.y);
+	glUniform1f(g->op, op);
+	glUniform1f(g->smode, smode);
+	if(gs == nil){
+		c = par->srgba;
+		glUniform4f(g->scol, c>>24, (c>>16)&0xFF, (c>>8)&0xFF, c&0xFF);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}else{
+		glActiveTexture(GL_TEXTURE0);
+		nearest(gs->tex, salpha);
+		glUniform1i(g->stex, 0);
+		glUniform1f(g->srepl, (src->flags&Frepl) != 0);
+		glUniform1f(g->salpha, salpha);
+		glUniform4f(g->sr, src->r.min.x, src->r.min.y, src->r.max.x, src->r.max.y);
+		glUniform2f(g->sdelta, par->sr.min.x - r.min.x, par->sr.min.y - r.min.y);
+		glUniform2f(g->sorg, gs->r.min.x, gs->r.min.y);
+		glUniform2f(g->ssize, Dx(gs->r), Dy(gs->r));
+	}
+	glUniform1f(g->mmode, mmode);
+	glUniform1f(g->mval, mv);
+	if(gm != nil){
+		glActiveTexture(GL_TEXTURE1);
+		nearest(gm->tex, mmode == 1);
+		glUniform1i(g->mtex, 1);
+		glUniform1f(g->mrepl, (mask->flags&Frepl) != 0);
+		glUniform4f(g->mr, mask->r.min.x, mask->r.min.y, mask->r.max.x, mask->r.max.y);
+		glUniform2f(g->mdelta, par->mr.min.x - r.min.x, par->mr.min.y - r.min.y);
+		glUniform2f(g->morg, gm->r.min.x, gm->r.min.y);
+		glUniform2f(g->msize, Dx(gm->r), Dy(gm->r));
+	}else{
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	glActiveTexture(GL_TEXTURE0);
+
+	/* r's corners, through the vertex buffer of 'T' (its layout, pos alone read) */
+	memset(q, 0, sizeof q);
+	for(i=0; i<4; i++){
+		q[i].pos[0] = 2.0*((i&1) ? rr.max.x : rr.min.x)/Dx(gd->r) - 1;
+		q[i].pos[1] = 2.0*((i&2) ? rr.max.y : rr.min.y)/Dy(gd->r) - 1;
+		q[i].pos[3] = 1;
+	}
+	glViewport(0, 0, Dx(gd->r), Dy(gd->r));
+	glScissor(rr.min.x, rr.min.y, Dx(rr), Dy(rr));
+	glDisable(GL_BLEND);
+	glDisable(GL_DEPTH_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, dalpha ? GL_TRUE : GL_FALSE);
+	if(!es)
+		glBindVertexArray(vao);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STREAM_DRAW);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if((k = glGetError()) != GL_NO_ERROR){
+		fprint(2, "devdraw: gl error %#x in 'd': memdraw draws them from now on\n", k);
+		nohwgen = 1;
+		return 0;
+	}
+	if(gd->win != nil){
+		glFlush();
+		glpending = 1;
+	}
+	gpuwrote(gd, r);
+	return 1;
+}
+
+/* hwgen1 with GL's context held: gimg makes textures too */
+static int
+hwgen(Memdrawparam *par, Gimg *gd)
+{
+	int ok;
+
+	acq();
+	ok = hwgen1(par, gd);
+	rel();
+	return ok;
 }
 
 /* hwbufcopy: a depth buffer on the GPU cleared there, from a replicated 1×1 */
@@ -2132,7 +2555,7 @@ int
 glinit(void)
 {
 	GLint maj, min, vp[2], i;
-	char err[128], *s;
+	char err[128], *s, *mn;
 	int verbose, cc;
 
 	if(inited)
@@ -2204,6 +2627,11 @@ glinit(void)
 			return 0;
 		}
 
+	if(!mkdprog()){
+		fprint(2, "devdraw: gl: the shader for 'd' does not link: memdraw draws them\n");
+		dprog.p = 0;
+	}
+
 	if(!es){
 		glGenVertexArrays(1, &vao);
 		glBindVertexArray(vao);
@@ -2235,6 +2663,8 @@ glinit(void)
 	glwinheld = winheld;
 	if(s != nil && strstr(s, "nowin") != nil)
 		nowin = 1;
+	if((mn = getenv("devdrawglmin")) != nil)
+		hwgenmin = atoi(mn);
 	on = 1;
 	selftest();
 	if(gltest.coverage == 0)
