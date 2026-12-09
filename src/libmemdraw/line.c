@@ -275,6 +275,27 @@ discend(Point p, int radius, Memimage *dst, Memimage *src, Point dsrc, int op)
 		r.min.y = p.y - radius;
 		r.max.x = p.x + radius+1;
 		r.max.y = p.y + radius+1;
+		if(op == SoverD && disc->depth == 1 && _memfillfast(dst, src, op)){
+			/* the brush's set pixels, a run at a time (fillpoly.c); not
+			 * under S, which zeroes those it leaves out */
+			int x, y, x0;
+			uchar *b;
+
+			for(y=0; y<Dy(r); y++){
+				b = byteaddr(disc, Pt(0, y));
+				x0 = -1;
+				for(x=0; x<=Dx(r); x++){
+					if(x < Dx(r) && (b[x>>3]>>(7-(x&7)) & 1)){
+						if(x0 < 0)
+							x0 = x;
+					}else if(x0 >= 0){
+						_memfillspan(dst, r.min.x+x0, r.min.x+x, r.min.y+y);
+						x0 = -1;
+					}
+				}
+			}
+			return;
+		}
 		memdraw(dst, r, src, addpt(r.min, dsrc), disc, Pt(0,0), op);
 	}
 }

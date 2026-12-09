@@ -155,6 +155,8 @@ extern void	mempoly(Memimage*, Point*, int, int, int, int,
 			Memimage*, Point, int);
 extern void	memfillpoly(Memimage*, Point*, int, int,
 			Memimage*, Point, int);
+extern int	_memfillfast(Memimage*, Memimage*, int);
+extern void	_memfillspan(Memimage*, int, int, int);
 extern void	_memfillpolysc(Memimage*, Point*, int, int,
 			Memimage*, Point, int, int, int, int);
 extern void	memimagedraw(Memimage*, Rectangle, Memimage*, Point,
