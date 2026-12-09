@@ -57,7 +57,7 @@
  * edges bottom-right, not top-left: "exactly one", which §5.5 allows
  * (the start-up test reports it); its depth is bronze (§7.1). It puts
  * a vertex a 1/16 pixel step off when 1/w is inexact, which emit makes
- * up for. Off unless asked for: see glinit.
+ * up for. Used where it pays: see glinit.
  *
  * Refused, so memdraw draws: dst not one of the 32-bit formats with
  * 8-bit channels, src sharing dst's pixels, an image larger than the
@@ -2908,20 +2908,54 @@ hasgl(int maj, int min, int M, int m, char *ext)
 	return 0;
 }
 
+/*
+ * Whether the window can be drawn where it is shown (on X, DRI3): a
+ * pixmap made into a texture. Without it each frame shown is read
+ * back, which costs more than memdraw saves (the Raspberry Pi 3
+ * headless, WSLg).
+ */
+static int
+caninplace(void)
+{
+	uintptr b;
+	GLuint t;
+	void *h;
+	int ok;
+
+	if(!glcanbindwin() || (b = glwintestbuf()) == 0)
+		return 0;
+	glGenTextures(1, &t);
+	ok = glbindwin(b, t, &h);
+	if(ok)
+		glunbindwin(h);
+	glDeleteTextures(1, &t);
+	glwinfreebuf(b);
+	return ok;
+}
+
+/*
+ * $devdrawgl: unset, the best here: the GPU when it is a real one and
+ * draws the window in place, else memdraw. 0 or off: memdraw. Any
+ * other value (1, on, nowin): the GPU whenever there is a context.
+ * A leading v prints the start-up test (v alone: the best here).
+ */
 int
 glinit(void)
 {
 	GLint maj, min, vp[2], i;
 	char err[128], *s, *mn;
-	int verbose, cc;
+	int verbose, cc, force;
+	char *k;
 
 	if(inited)
 		return on;
 	inited = 1;
 	s = getenv("devdrawgl");
 	verbose = s != nil && s[0] == 'v';
-	if(s != nil && (strcmp(s, "0") == 0 || strcmp(s, "off") == 0))
+	k = s == nil ? "" : s + verbose;
+	if(strcmp(k, "0") == 0 || strcmp(k, "off") == 0)
 		return 0;
+	force = k[0] != 0;
 	if(!glctxinit(err, sizeof err)){
 		if(verbose)
 			fprint(2, "devdraw: gl: %s\n", err);
@@ -2930,7 +2964,10 @@ glinit(void)
 	ctxdepth = 1;
 	snprint(gltest.renderer, sizeof gltest.renderer, "%s, %s",
 		(char*)glGetString(GL_RENDERER), (char*)glGetString(GL_VERSION));
-	if(s == nil && (software(gltest.renderer) || glctxes)){
+	if(!force && (software(gltest.renderer) || !caninplace())){
+		if(verbose)
+			fprint(2, "devdraw: gl: %s: memdraw is faster here (%s)\n", gltest.renderer,
+				software(gltest.renderer) ? "a software renderer" : "the window cannot be drawn in place");
 		rel();
 		return 0;
 	}

@@ -128,28 +128,35 @@ without OpenGL.
 .SH ENVIRONMENT
 .TP
 .B devdrawgl
-Whether to draw with OpenGL.
-Unset, it is used if the context is desktop OpenGL from a GPU, not a
-software renderer (Mesa's llvmpipe, softpipe, swrast), and not OpenGL ES 2.0,
-whose window must be read back for each frame without DRI3.
+Whether to draw with the GPU.
+Unset, the best here:
+the GPU if it is a real one, not a software renderer (Mesa's llvmpipe,
+softpipe, swrast), and the window can be drawn where it is shown (on X,
+DRI3); otherwise each frame would be read back, which costs more than
+.I memdraw
+saves.
+The variable locks the choice:
 .B 0
 or
-.BR off :
-never.
-Any other value, such as
-.B 1
-or
-.BR on :
-whenever a context can be made.
-A value starting with
+.BR off ,
+never;
+.BR 1 ,
+.B on
+or any other value, whenever a context can be made.
+A leading
 .B v
-also prints the renderer and the start-up test's result on standard error.
+also prints the renderer and the start-up test's result, or why the
+GPU is not used, on standard error
+.RB ( v
+alone keeps the default choice,
+.B v1
+locks it on).
 A value containing
 .BR nowin ,
 such as
 .BR 1nowin ,
-does not draw in the window's image, but reads each frame back (for
-comparing the two).
+uses the GPU but does not draw in the window's image, reading each
+frame back (for comparing the two).
 .TP
 .B devdrawglctx
 The OpenGL context to make.
@@ -160,9 +167,7 @@ such as
 .BR 3.1 ,
 only that desktop version;
 .BR es2 ,
-only OpenGL ES 2.0 (with
-.B devdrawgl=1
-to use it).
+only OpenGL ES 2.0.
 Other values make no context.
 .TP
 .B devdrawglmin

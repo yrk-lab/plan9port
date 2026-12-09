@@ -159,6 +159,26 @@ glwindisplay(void)
 	return d;
 }
 
+/* a 1×1 pixmap of the screen's depth, to try glbindwin on (glinit) */
+uintptr
+glwintestbuf(void)
+{
+	Pixmap p;
+
+	if(_x.display == nil)
+		return 0;
+	p = XCreatePixmap(_x.display, DefaultRootWindow(_x.display), 1, 1, _x.depth);
+	XSync(_x.display, False);
+	return p;
+}
+
+void
+glwinfreebuf(uintptr p)
+{
+	XFreePixmap(_x.display, p);
+	XSync(_x.display, False);
+}
+
 uintptr
 glwinbuf(Memimage *m)
 {
