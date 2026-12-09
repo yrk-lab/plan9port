@@ -108,10 +108,14 @@ tolerances of
 not always
 .IR memdraw 's
 exact values; other draws are exact.
-Concave polygons, depth buffers of type
-.B ZAUTO
-on OpenGL ES, and formats the GPU does not hold are left to
+Concave polygons and formats the GPU does not hold are left to
 .IR memdraw .
+A
+.B ZAUTO
+depth buffer is a 32-bit float one on desktop OpenGL
+and 24 bits, as
+.BR Z24X8 ,
+on OpenGL ES 2.0.
 .PP
 The variables in ENVIRONMENT below choose and tune it.
 Setting
