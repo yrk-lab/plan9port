@@ -51,8 +51,9 @@
  *
  * GLES 2 with extensions (es: the Raspberry Pi 3's VC4), where there
  * is no GL 3.1: the sampler path alone (else memdraw), in a GLSL ES
- * shader; depth by window z (no glClipControl) in Z16 and Z24X8 (no
- * ZAUTO); clears by glClear; copies as two triangles (escopy). VC4 breaks ties on
+ * shader; depth by window z (no glClipControl) in Z16 and Z24X8, and
+ * ZAUTO as Z24X8 (the same word: 24 bits of depth, the low 8 kept as
+ * stencil, so depths the GPU leaves come back exact); clears by glClear; copies as two triangles (escopy). VC4 breaks ties on
  * edges bottom-right, not top-left: "exactly one", which §5.5 allows
  * (the start-up test reports it); its depth is bronze (§7.1). It puts
  * a vertex a 1/16 pixel step off when 1/w is inexact, which emit makes
@@ -127,7 +128,7 @@ static Gimg	*gimgs;
 static int	ctxdepth;
 static int	glpending;	/* GL drew in a window system's buffer, not yet finished */
 static int	nowin;	/* $devdrawgl has nowin: read back for the window (for comparing) */
-static int	es;	/* GLES 2 (glctxes): the sampler path alone, no ZAUTO */
+static int	es;	/* GLES 2 (glctxes): the sampler path alone, ZAUTO as Z24X8 */
 static int	escopying;	/* escopy is drawing: src within its rectangle and clipr */
 static int	vc4;	/* VC4: emit puts vertices half a step out; depth bronze */
 static void	(*cleartex)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*);
@@ -496,7 +497,7 @@ zindex(u32int chan)
 	case Z24X8:
 		return 1;
 	case ZAUTO:
-		return 2;
+		return es ? 1 : 2;	/* GLES 2: no float depth; the same word as Z24X8 */
 	}
 	return -1;
 }
@@ -2740,7 +2741,7 @@ selftest(void)
 	memfillcolor(r1, 0);
 	drawboth(0, r1, zr, src, t1, nelem(t1), Zalways|Zwrite);
 	ncov = 0;
-	for(j=0; j<Nz && on && !(es && j == 2); j++){	/* GLES 2: no ZAUTO */
+	for(j=0; j<Nz && on; j++){
 		zg = mkimg(zchan[j], j == 1 ? 0xFF : 0xFF);
 		if(zg == nil){
 			on = 0;
@@ -2761,11 +2762,12 @@ selftest(void)
 			gltest.npix[j]++;
 			z = px(zr, x, y);
 			kz = px(zg, x, y);
-			if(j == 1)
-				kz >>= 8;
-			if(j < 2){
-				unit = 1 << (32 - zbits[j]);
-				e = fabs((double)kz - (z >> (32 - zbits[j])));
+			if(j == 1 || es && j == 2)
+				kz >>= 8;	/* GLES 2's ZAUTO: Z24X8's texture */
+			if(j < 2 || es){
+				k = j < 2 ? zbits[j] : 24;
+				unit = 1 << (32 - k);
+				e = fabs((double)kz - (z >> (32 - k)));
 			}else{
 				frexp(kz/4294967296.0, &k);
 				unit = ldexp(1, k + 8);
