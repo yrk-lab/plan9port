@@ -23,6 +23,8 @@ mempoly,
 memellipse,
 memfillpoly,
 memtriangles,
+memyuv,
+memyuvok,
 memimageline,
 memimagedraw,
 drawclip,
@@ -37,6 +39,7 @@ memimagestring,
 iprint,
 hwdraw,
 hwtriangles,
+hwyuv,
 hwbufcopy,
 memsync,
 memputs \- drawing routines for memory-resident images
@@ -138,6 +141,9 @@ void	memfillpoly(Memimage *dst, Point *p, int np, int wind,
 		   Memimage *src, Point sp, Drawop op)
 void	memtriangles(Memimage *dst, Memimage *zbuf, Memimage *src,
 	   Point sp, Vertex *v, int n, u32int mode, int op)
+void	memyuv(Memimage *dst, Rectangle r, Memimage *y, Memimage *u,
+	   Memimage *v, Rectangle sr, int flags, int op)
+int	memyuvok(Memimage *y, Memimage *u, Memimage *v)
 void	memimageline(Memimage *dst, Point p0, Point p1, int end0,
 	   int end1, int radius, Memimage *src, Point sp, Drawop op)
 void	memimagedraw(Memimage *dst, Rectangle r, Memimage *src,
@@ -170,6 +176,7 @@ int	hwdraw(Memdrawparam *param)
 .ft L
 .nf
 int	hwtriangles(Memtriparam *param)
+int	hwyuv(Memyuvparam *param, Rectangle r)
 int	hwbufcopy(Memimage *dst, Rectangle r, Memimage *src, Point sp)
 void	memsync(Memimage *i, Rectangle r, int mode)
 void	(*memsynchook)(Memimage *i, Rectangle r, int mode)
@@ -398,6 +405,15 @@ only on
 rather than
 .BR Font s.
 .PP
+.I Memyuv
+is
+.IR yuvdrawop ,
+and is within 1 of exact in each channel.
+.I Memyuvok
+returns 1 if the three images make a picture for it, and 0 if not;
+.I memyuv
+then draws nothing.
+.PP
 .I Drawclip
 takes the images involved in a draw operation,
 together with the destination rectangle
@@ -451,8 +467,13 @@ given a
 .B Memtriparam
 whose
 .B r
-is the area being drawn,
-and
+is the area being drawn;
+.I hwyuv
+for the part
+.I r
+of the picture
+.IR memyuv ,
+draws; and
 .I hwbufcopy
 for
 .IR membufcopy .

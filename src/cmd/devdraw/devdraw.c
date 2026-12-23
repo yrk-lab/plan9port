@@ -1390,8 +1390,8 @@ draw_datawrite(Client *client, void *v, int n)
 			dstid = BGLONG(a+1);
 			dst = drawimage(client, a+1);
 			drawrectangle(&r, a+5);
-			for(i=0; i<3; i++)
-				if((yuv[i] = drawimage(client, a+21+4*i)) == nil)
+			for(j=0; j<3; j++)
+				if((yuv[j] = drawimage(client, a+21+4*j)) == nil)
 					goto Enodrawimage;
 			if(!dst)
 				goto Enodrawimage;

@@ -2,7 +2,7 @@
 .SH NAME
 Image, draw, drawop, gendraw, gendrawop, drawreplxy, drawrepl,
 replclipr, line, lineop, poly, polyop, fillpoly, fillpolyop,
-triangles, trianglesop, Vertex, bezier, bezierop,
+triangles, trianglesop, Vertex, yuvdraw, yuvdrawop, bezier, bezierop,
 bezspline, bezsplineop, bezsplinepts, fillbezier, fillbezierop, 
 fillbezspline, fillbezsplineop, ellipse, ellipseop, 
 fillellipse, fillellipseop, arc, arcop, fillarc, fillarcop, 
@@ -114,6 +114,12 @@ int	triangles(Image *dst, Image *zbuf, Image *src, Point sp,
 .PB
 int	trianglesop(Image *dst, Image *zbuf, Image *src, Point sp,
 		Vertex *v, int n, ulong mode, Drawop op)
+.PB
+void	yuvdraw(Image *dst, Rectangle r, Image *y, Image *u, Image *v,
+		Rectangle sr, int flags)
+.PB
+void	yuvdrawop(Image *dst, Rectangle r, Image *y, Image *u, Image *v,
+		Rectangle sr, int flags, Drawop op)
 .PB
 int	bezier(Image *dst, Point p0, Point p1, Point p2, Point p3,
 		int end0, int end1, int radius, Image *src, Point sp)
@@ -733,6 +739,67 @@ calling
 with
 .I n
 = 0, which draws nothing, and flushing again.
+.TP
+\f5yuvdraw(\f2dst\fP, \f2r\fP, \f2y\fP, \f2u\fP, \f2v\fP, \f2sr\fP, \f2flags\fP)
+.I Yuvdraw
+converts a YUV (strictly, YCbCr) picture, as video has, to RGB,
+scales it, and draws it in the
+rectangle
+.I r
+of
+.IR dst .
+The picture is three
+.B GREY8
+images:
+.I y
+is its luma, and
+.I u
+and
+.I v
+its chroma, Cb and Cr.
+These two have the same size, which on each axis is that of
+.I y
+or half of it, rounded up; it tells the layout: 4:2:0, 4:2:2 or 4:4:4.
+.IP
+The part
+.I sr
+of the picture, in the coordinates of
+.IR y ,
+fills
+.IR r .
+.I Sr
+is in 16.16 fixed point, so the whole picture is
+.BR y->r
+with each coordinate shifted left by 16.
+What it takes from outside the picture is the nearest edge's color.
+.I Flags
+is a combination of
+.BR Ybt709 ,
+for the matrix of BT.709 (high definition) and not of BT.601;
+.BR Yfull ,
+if samples use all of 0 to 255, as in JPEG, and not 16 to 235
+(240 for chroma);
+and
+.BR Ysmooth ,
+to scale bilinearly and not take the nearest sample.
+.IP
+The picture is opaque.
+The
+.B clipr
+and
+.B repl
+of the three images are ignored, and none may be a window.
+The draw device refuses other images, flags or an empty
+.I sr
+by failing the next flush.
+If
+.I r
+is empty nothing is drawn; a client can find out whether the device
+has
+.I yuvdraw
+by flushing, calling it with an empty
+.I r
+and flushing again.
 .TP
 \f5bezier(\f2dst\fP, \f2a\fP, \f2b\fP, \f2c\fP, \f2d\fP, \f2end0\fP, \f2end1\fP, \f2thick\fP, \f2src\fP, \f2sp\fP)
 .I Bezier

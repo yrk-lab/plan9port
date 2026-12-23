@@ -22,6 +22,7 @@ typedef struct	Rectangle Rectangle;
 typedef struct	RGB RGB;
 typedef struct	Screen Screen;
 typedef struct	Subfont Subfont;
+typedef struct	Vblank Vblank;
 typedef struct	Vertex Vertex;
 
 struct Mux;
@@ -261,6 +262,13 @@ struct Display
 	Font	*lastfont;
 };
 
+struct Vblank
+{
+	uvlong	msc;	/* blanks so far */
+	vlong	ust;	/* nsec when this one began */
+	ulong	shown;	/* this connection's visible flushes */
+};
+
 struct Image
 {
 	Display		*display;	/* display holding data */
@@ -397,6 +405,7 @@ extern int	bytesperline(Rectangle, int);
 extern void	closedisplay(Display*);
 extern void	drawerror(Display*, char*);
 extern int	flushimage(Display*, int);
+extern int	waitvblank(Display*, Vblank*);
 extern int	freeimage(Image*);
 extern int	_freeimage1(Image*);
 extern int	geninitdraw(char*, void(*)(Display*, char*), char*, char*, char*, int);
