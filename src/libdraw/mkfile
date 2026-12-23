@@ -59,6 +59,7 @@ OFILES=\
 	window.$O\
 	writeimage.$O\
 	writesubfont.$O\
+	yuvdraw.$O\
 	wsys.$O\
 	unix.$O\
 

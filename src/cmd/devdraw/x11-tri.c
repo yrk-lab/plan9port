@@ -7,10 +7,10 @@
 #include "x11-memdraw.h"
 
 /*
- * Triangles into an image with an X pixmap: draw into the
+ * Triangles and video into an image with an X pixmap: draw into the
  * in-memory bits, in bands of rows shared out among procs.
  * Bands touch disjoint pixels of dst and the depth buffer, so the
- * result is that of one _memtridraw.
+ * result is that of one _memtridraw or _memyuvdraw.
  */
 
 enum
@@ -24,6 +24,7 @@ typedef struct Job Job;
 struct Job
 {
 	Memtriparam	*par;
+	Memyuvparam	*video;	/* the job instead, if not nil */
 	Rectangle	r;
 	Point	zoff;
 	int	nband;
@@ -51,7 +52,10 @@ bands(Job *j)
 		r.min.y += b*j->h;
 		if(r.min.y + j->h < r.max.y)
 			r.max.y = r.min.y + j->h;
-		_memtridraw(j->par, r, j->zoff);
+		if(j->video != nil)
+			_memyuvdraw(j->video, r);
+		else
+			_memtridraw(j->par, r, j->zoff);
 	}
 }
 
@@ -106,11 +110,11 @@ onx(Memimage *dst)
 	return 0;
 }
 
-void
-memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
+/* clipr of the job, shared out */
+static void
+share(Job *j, Rectangle clipr)
 {
 	static int started;
-	Job j;
 	int i, k, n;
 
 	if(!started){
@@ -119,23 +123,49 @@ memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
 	}
 	n = Dy(clipr)/Minband;
 	if(nhelp == 0 || n < 2 || Dx(clipr)*Dy(clipr) < Minarea)
-		_memtridraw(par, clipr, zoff);
-	else{
-		if(n > 4*(nhelp+1))
-			n = 4*(nhelp+1);
+		n = 1;
+	if(n > 4*(nhelp+1))
+		n = 4*(nhelp+1);
+	j->r = clipr;
+	j->h = (Dy(clipr)+n-1)/n;
+	j->nband = (Dy(clipr)+j->h-1)/j->h;
+	k = nhelp < j->nband-1 ? nhelp : j->nband-1;
+	for(i=0; i<k; i++)
+		sendp(jobc, j);
+	bands(j);
+	for(i=0; i<k; i++)
+		recvul(donec);
+}
+
+void
+memtridraw(Memtriparam *par, Rectangle clipr, Point zoff)
+{
+	Job j;
+
+	if(Dx(clipr) <= 0 || Dy(clipr) <= 0)
+		return;
+	memset(&j, 0, sizeof j);
+	j.par = par;
+	j.zoff = zoff;
+	share(&j, clipr);
+	tridone(par->dst, clipr);
+}
+
+/* what isn't written directly goes through memimagedraw, not for many procs */
+void
+memyuvdraw(Memyuvparam *par, Rectangle clipr)
+{
+	Job j;
+
+	if(Dx(clipr) <= 0 || Dy(clipr) <= 0 || hwyuv(par, clipr))
+		return;
+	memyuvsync(par, clipr);
+	if(_memyuvdirect(par)){
 		memset(&j, 0, sizeof j);
-		j.par = par;
-		j.r = clipr;
-		j.zoff = zoff;
-		j.h = (Dy(clipr)+n-1)/n;
-		j.nband = (Dy(clipr)+j.h-1)/j.h;
-		k = nhelp < j.nband-1 ? nhelp : j.nband-1;
-		for(i=0; i<k; i++)
-			sendp(jobc, &j);
-		bands(&j);
-		for(i=0; i<k; i++)
-			recvul(donec);
-	}
+		j.video = par;
+		share(&j, clipr);
+	}else
+		_memyuvdraw(par, clipr);
 	tridone(par->dst, clipr);
 }
 
@@ -202,7 +232,7 @@ glwinsync(uintptr pix)
 		XDestroyImage(xi);
 }
 
-/* r of dst was drawn in memory, by memtridraw, hwtriangles or hwdraw */
+/* r of dst was drawn in memory, by memtridraw, memyuvdraw or the GPU */
 void
 tridone(Memimage *dst, Rectangle r)
 {

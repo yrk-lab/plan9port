@@ -16,6 +16,7 @@ OFILES=\
 	ltorear.$O\
 	tri.$O\
 	unload.$O\
+	yuv.$O\
 
 HFILES=\
 	$PLAN9/include/draw.h\

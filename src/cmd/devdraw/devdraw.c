@@ -721,7 +721,7 @@ draw_datawrite(Client *client, void *v, int n)
 	DScreen *dscrn;
 	FChar *fc;
 	Fmt fmt;
-	Memimage *dst, *i, *l, **lp, *mask, *src, *zb;
+	Memimage *dst, *i, *l, **lp, *mask, *src, *zb, *yuv[3];
 	Memscreen *scrn;
 	Point p, *pp, q, sp;
 	Rectangle clipr, r;
@@ -1380,6 +1380,42 @@ draw_datawrite(Client *client, void *v, int n)
 				dstflush(client, dstid, dst, r);
 			}
 			free(vp);
+			continue;
+
+		/* video: 'V' dstid[4] R[4*4] yid[4] uid[4] vid[4] SR[4*4] flags[4] */
+		case 'V':
+			m = 1+4+4*4+4+4+4+4*4+4;
+			if(n < m)
+				goto Eshortdraw;
+			dstid = BGLONG(a+1);
+			dst = drawimage(client, a+1);
+			drawrectangle(&r, a+5);
+			for(i=0; i<3; i++)
+				if((yuv[i] = drawimage(client, a+21+4*i)) == nil)
+					goto Enodrawimage;
+			if(!dst)
+				goto Enodrawimage;
+			drawrectangle(&clipr, a+33);
+			mode = BGLONG(a+49);
+			if(isbuf(dst))
+				goto Emisbuf;
+			if(!memyuvok(yuv[0], yuv[1], yuv[2])){
+				err = "bad video planes";
+				goto error;
+			}
+			if((mode&~Yflagmask) != 0){
+				err = "bad video flags";
+				goto error;
+			}
+			op = drawclientop(client);
+			if(r.min.x >= r.max.x || r.min.y >= r.max.y)
+				continue;
+			if(clipr.min.x >= clipr.max.x || clipr.min.y >= clipr.max.y){
+				err = "bad video source";
+				goto error;
+			}
+			memlyuv(dst, r, yuv[0], yuv[1], yuv[2], clipr, mode, op);
+			dstflush(client, dstid, dst, r);
 			continue;
 
 		/* read: 'r' id[4] R[4*4] */
