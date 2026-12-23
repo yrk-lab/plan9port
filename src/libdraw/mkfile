@@ -58,7 +58,9 @@ OFILES=\
 	unloadimage.$O\
 	window.$O\
 	writeimage.$O\
+	vblank.$O\
 	writesubfont.$O\
+	yuvdraw.$O\
 	wsys.$O\
 	unix.$O\
 

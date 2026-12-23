@@ -79,6 +79,9 @@ triangles (the
 .B T
 message of
 .MR draw 3 ),
+video (the
+.B V
+message; not with OpenGL ES or Metal so far),
 and, on images already on the GPU,
 fills, copies, any other draw with its source and mask,
 and lines and polygons as triangles.
@@ -98,7 +101,7 @@ otherwise each frame shown is read back.
 On macOS it uses Metal on the built-in GPU (the low-power one
 where there are two) and always draws the window's image in place.
 .PP
-At its first triangles,
+At its first triangles or video,
 .I devdraw
 tests the GPU against
 .MR memdraw 3 :
@@ -110,7 +113,7 @@ tolerances of
 .BR devdrawgl=v ),
 not always
 .IR memdraw 's
-exact values; other draws are exact.
+exact values; other draws, video among them, are exact.
 Concave polygons and formats the GPU does not hold are left to
 .IR memdraw .
 A
@@ -200,7 +203,7 @@ are queued and drawn on the GPU as triangles, one draw a run.
 .B NPROC
 The number of processors
 .I memdraw
-uses for triangles, in horizontal bands, when the GPU does not draw them.
+uses for triangles and video, in horizontal bands, when the GPU does not draw them.
 Default: the processors online, at most 16.
 .TP
 .B DEVDRAWTRACE

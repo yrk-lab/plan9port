@@ -1,6 +1,6 @@
 .TH GRAPHICS 3
 .SH NAME
-Display, Point, Rectangle, Cursor, initdraw, geninitdraw, drawerror, initdisplay, closedisplay, getwindow, gengetwindow, flushimage, bufimage, lockdisplay, unlockdisplay, cursorswitch, cursorset, openfont, buildfont, freefont, Pfmt, Rfmt, strtochan, chantostr, chantodepth \- interactive graphics
+Display, Point, Rectangle, Cursor, initdraw, geninitdraw, drawerror, initdisplay, closedisplay, getwindow, gengetwindow, flushimage, waitvblank, bufimage, lockdisplay, unlockdisplay, cursorswitch, cursorset, openfont, buildfont, freefont, Pfmt, Rfmt, strtochan, chantostr, chantodepth \- interactive graphics
 .SH SYNOPSIS
 .nf
 .PP
@@ -39,6 +39,9 @@ void	closedisplay(Display *d)
 .PP
 .B
 int	flushimage(Display *d, int vis)
+.PP
+.B
+int	waitvblank(Display *d, Vblank *v)
 .PP
 .B
 int	bufimage(Display *d, int n)
@@ -556,6 +559,36 @@ is used to allocate space for
 .I n
 bytes in the display buffer.
 It is used by all the graphics routines to send messages to the display.
+.PP
+.I Waitvblank
+waits for the next vertical blank of the main display,
+the moment to draw what should be seen whole, and fills in
+.IR v :
+.IP
+.EX
+.ta 6n +8n +8n
+typedef struct Vblank {
+	uvlong	msc;	/* blanks so far */
+	vlong	ust;	/* nsec(2) when this one began */
+	ulong	shown;	/* this connection's visible flushes */
+} Vblank;
+.EE
+.PP
+A jump of
+.B msc
+by more than one means blanks missed since the last call.
+.B Shown
+counts the calls of
+.I flushimage
+with
+.I vis
+set that had reached the screen,
+those the library makes itself included.
+.I Waitvblank
+does not flush, and needs no lock on the display.
+It returns \-1 where the blanks are not known,
+which on plan9port is everywhere so far;
+the program then goes by the clock.
 .PP
 The functions
 .I strtochan

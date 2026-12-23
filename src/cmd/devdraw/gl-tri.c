@@ -74,7 +74,7 @@ enum
 {
 	Vmax	= 16384,	/* largest viewport used: x, y exact in float */
 	Nz	= 3,	/* depth formats: Z16, Z24X8, ZAUTO */
-	Kgrey	= Nz,	/* Gimg kind: a mask's 8-bit values (GREY1 to GREY8), never drawn on */
+	Kgrey	= Nz,	/* Gimg kind: 8-bit values of a mask or a video plane (GREY1 to GREY8), never drawn on */
 	GLluminance	= 0x1909,	/* GL_LUMINANCE: GLES 2's one-channel texture, not in core GL */
 };
 
@@ -386,6 +386,56 @@ static Dprog	dprog;
 static GLuint	dcopy[2];	/* dst's pixels for the shader: [dst has alpha] */
 static int	dcw[2], dch[2];
 static int	nohwgen;	/* hwgen failed: memdraw draws 'd' */
+
+/*
+ * 'V' on the GPU (glyuv): memyuv's arithmetic in its fixed point, so
+ * its pixels. taps: where each column (rows 0 and 1: luma, chroma)
+ * and row (2 and 3) drawn samples, from _memyuvtaps. Not with GLES 2,
+ * which has no integers to count on.
+ */
+static char yfs[] =
+	"uniform ivec2 org;\n"	/* the framebuffer's pixel of the first tap */
+	"uniform int smooth_;\n"
+	"uniform int m[6];\n"	/* Memyuvmatrix */
+	"uniform isampler2D taps;\n"
+	"uniform sampler2D yt, ut, vt;\n"
+	"out vec4 o;\n"
+	"int px(sampler2D t, int x, int y){ return int(texelFetch(t, ivec2(x, y), 0).r*255.0 + 0.5); }\n"
+	/* a tap: i, j, and the fraction of j, 12 bits */
+	"int row(sampler2D t, ivec4 h, int y){\n"
+	"	int a = px(t, h.x, y), b = px(t, h.y, y);\n"
+	"	return ((a<<12) + h.z*(b-a) + 8)>>4;\n"
+	"}\n"
+	"int bi(sampler2D t, ivec4 h, ivec4 v){\n"
+	"	return (row(t, h, v.x)*(4096-v.z) + row(t, h, v.y)*v.z + 4096)>>13;\n"
+	"}\n"
+	"void main(){\n"
+	"	ivec2 p = ivec2(gl_FragCoord.xy) - org;\n"
+	"	ivec4 hy = texelFetch(taps, ivec2(p.x, 0), 0), hc = texelFetch(taps, ivec2(p.x, 1), 0);\n"
+	"	ivec4 ly = texelFetch(taps, ivec2(p.y, 2), 0), lc = texelFetch(taps, ivec2(p.y, 3), 0);\n"
+	"	int l, u, v, s = 0;\n"
+	"	if(smooth_ != 0){\n"
+	"		s = 7;\n"
+	"		l = bi(yt, hy, ly); u = bi(ut, hc, lc); v = bi(vt, hc, lc);\n"
+	"	}else{\n"
+	"		l = px(yt, hy.x, ly.x); u = px(ut, hc.x, lc.x); v = px(vt, hc.x, lc.x);\n"
+	"	}\n"
+	"	l = (l - (m[0]<<s))*m[1] + (4096<<s);\n"
+	"	u -= 128<<s;\n"
+	"	v -= 128<<s;\n"
+	"	ivec3 c = ivec3(l + m[2]*v, l + m[3]*u + m[4]*v, l + m[5]*u) >> (13+s);\n"
+	"	o = vec4(vec3(clamp(c, 0, 255)), 255.0) / 255.0;\n"
+	"}\n";
+
+typedef struct Yprog Yprog;
+struct Yprog
+{
+	GLuint	p;
+	GLint	org, smooth_, m, taps, yt, ut, vt;
+};
+static Yprog	yprog;
+static GLuint	taptex;
+static int	tapw;	/* its width */
 /*
  * Smaller 'd's are left to memdraw, on the rows glsync reads back:
  * on a tiler (V3D, VC4) each draw that copies dst flushes the tiles,
@@ -591,6 +641,31 @@ mkdprog(void)
 	U(smode); U(srepl); U(salpha); U(scol); U(sr); U(sdelta); U(sorg); U(ssize); U(stex);
 	U(mmode); U(mrepl); U(mval); U(mr); U(mdelta); U(morg); U(msize); U(mtex);
 	U(dread); U(dalpha); U(dorg); U(dsize); U(dtex);
+#undef U
+	return 1;
+}
+
+static int
+mkyprog(void)
+{
+	GLuint v, f;
+	GLint ok;
+	Yprog *g;
+
+	g = &yprog;
+	if((v = shader(GL_VERTEX_SHADER, "#define IN in\n", dvs)) == 0 || (f = shader(GL_FRAGMENT_SHADER, nil, yfs)) == 0)
+		return 0;
+	g->p = glCreateProgram();
+	glAttachShader(g->p, v);
+	glAttachShader(g->p, f);
+	glBindAttribLocation(g->p, 0, "pos");
+	glBindFragDataLocation(g->p, 0, "o");
+	glLinkProgram(g->p);
+	glGetProgramiv(g->p, GL_LINK_STATUS, &ok);
+	if(!ok)
+		return 0;
+#define U(x) g->x = glGetUniformLocation(g->p, #x)
+	U(org); U(smooth_); U(m); U(taps); U(yt); U(ut); U(vt);
 #undef U
 	return 1;
 }
@@ -803,6 +878,15 @@ loadgrey(Gimg *g, Rectangle r)
 	int x, y, d, n, v, sh;
 
 	d = chantodepth(g->chan);
+	if(d == 8){
+		glBindTexture(GL_TEXTURE_2D, g->tex);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, g->width*sizeof(u32int));
+		glTexSubImage2D(GL_TEXTURE_2D, 0, r.min.x - g->r.min.x, r.min.y - g->r.min.y, Dx(r), Dy(r),
+			es ? GLluminance : GL_RED, GL_UNSIGNED_BYTE,
+			g->addr + (r.min.y - g->r.min.y)*g->width*sizeof(u32int) + (r.min.x - g->r.min.x));
+		return;
+	}
 	if((b = swapbuf(Dx(r)*Dy(r))) == nil)
 		return;
 	q = b;
@@ -813,7 +897,7 @@ loadgrey(Gimg *g, Rectangle r)
 			v = row[n*d/8];
 			sh = 8 - d - (n*d & 7);
 			v = (v >> sh) & ((1<<d) - 1);
-			*q++ = d == 8 ? v : v*255/((1<<d) - 1);
+			*q++ = v*255/((1<<d) - 1);
 		}
 	}
 	glBindTexture(GL_TEXTURE_2D, g->tex);
@@ -3026,6 +3110,11 @@ glinit(void)
 		dprog.p = 0;
 	}
 
+	if(!es && !mkyprog()){
+		fprint(2, "devdraw: gl: the shader for 'V' does not link: memdraw draws it\n");
+		yprog.p = 0;
+	}
+
 	if(!es){
 		glGenVertexArrays(1, &vao);
 		glBindVertexArray(vao);
@@ -3087,6 +3176,158 @@ glinit(void)
 	}
 	rel();
 	return on;
+}
+
+/* the columns' and rows' samples of r, as yfs takes them */
+static int
+loadtaps(Memyuvparam *p, Rectangle r)
+{
+	Memyuvtap *t;
+	GLint *b, *q;
+	int i, j, n, w;
+
+	w = Dx(r) > Dy(r) ? Dx(r) : Dy(r);
+	t = malloc(2*w*sizeof t[0]);
+	b = mallocz(4*4*w*sizeof b[0], 1);
+	if(t == nil || b == nil){
+		free(t);
+		free(b);
+		return 0;
+	}
+	for(i=0; i<2; i++){
+		n = i == 0 ? Dx(r) : Dy(r);
+		_memyuvtaps(p, i, i == 0 ? r.min.x : r.min.y, n, t, t+w);
+		for(j=0; j<2*w; j++){
+			if(j%w >= n)
+				continue;
+			q = b + 4*(2*i*w + j);
+			q[0] = t[j].i;
+			q[1] = t[j].j;
+			q[2] = t[j].f;
+		}
+	}
+	if(w > tapw){
+		if(taptex)
+			glDeleteTextures(1, &taptex);
+		tapw = roundup(w);
+		if(tapw > maxtex)
+			tapw = maxtex;
+		taptex = newtex(GL_RGBA32I, tapw, 4, GL_RGBA_INTEGER, GL_INT);
+	}
+	glBindTexture(GL_TEXTURE_2D, taptex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, 4, GL_RGBA_INTEGER, GL_INT, b);
+	free(t);
+	free(b);
+	return 1;
+}
+
+static int
+glyuv(Memyuvparam *p, Rectangle r)
+{
+	Gimg *gd, *g[3];
+	GLenum f = 0, t = 0;
+	Memyuvmatrix *m;
+	GLint c[6];
+	Rectangle q;
+	Gv v[4];
+	int alpha, i;
+
+	if(yprog.p == 0 || !_memyuvdirect(p) || !pixfmt(p->dst->chan, &f, &t, &alpha))
+		return 0;
+	if(Dx(r)*Dy(r) < hwgenmin && p->dst->data->hw == nil)
+		return 0;	/* memdraw is as fast */
+	if((gd = gimg(p->dst, -1)) == nil
+	|| (g[0] = gimg(p->y, Kgrey)) == nil
+	|| (g[1] = gimg(p->u, Kgrey)) == nil
+	|| (g[2] = gimg(p->v, Kgrey)) == nil)
+		return 0;
+	/* the taps count from the plane's own corner */
+	if(!eqrect(g[0]->r, p->y->r) || !eqrect(g[1]->r, p->u->r) || !eqrect(g[2]->r, p->v->r))
+		return 0;
+	glActiveTexture(GL_TEXTURE0);
+	if(!loadtaps(p, r))
+		return 0;
+	/* r is overwritten: what the CPU changed there need not be loaded */
+	if(rectinrect(gd->cpudirty, r))
+		gd->cpudirty = Rect(0, 0, 0, 0);
+	gpuready(gd);
+	for(i=0; i<3; i++)
+		gpuready(g[i]);
+	for(i=0; i<3; i++){
+		glActiveTexture(GL_TEXTURE1+i);
+		glBindTexture(GL_TEXTURE_2D, g[i]->tex);
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, taptex);
+	glBindFramebuffer(GL_FRAMEBUFFER, gd->fbo);
+	glDrawBuffer(GL_COLOR_ATTACHMENT0);
+
+	q = rectsubpt(r, gd->r.min);
+	m = _memyuvmatrix(p->flags);
+	c[0] = m->y0;
+	c[1] = m->y;
+	c[2] = m->rv;
+	c[3] = m->gu;
+	c[4] = m->gv;
+	c[5] = m->bu;
+	glUseProgram(yprog.p);
+	glUniform2i(yprog.org, q.min.x, q.min.y);
+	glUniform1i(yprog.smooth_, (p->flags&Ysmooth) != 0);
+	glUniform1iv(yprog.m, 6, c);
+	glUniform1i(yprog.taps, 0);
+	glUniform1i(yprog.yt, 1);
+	glUniform1i(yprog.ut, 2);
+	glUniform1i(yprog.vt, 3);
+	glDisable(GL_BLEND);
+	glDisable(GL_DEPTH_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glViewport(q.min.x, q.min.y, Dx(q), Dy(q));
+	glScissor(q.min.x, q.min.y, Dx(q), Dy(q));
+	/* two triangles over the viewport, as hwgen1 */
+	memset(v, 0, sizeof v);
+	for(i=0; i<4; i++){
+		v[i].pos[0] = (i&1) ? 1 : -1;
+		v[i].pos[1] = (i&2) ? 1 : -1;
+		v[i].pos[3] = 1;
+	}
+	glBindVertexArray(vao);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	for(i=3; i>=0; i--){
+		glActiveTexture(GL_TEXTURE0+i);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	if((i = glGetError()) != GL_NO_ERROR){
+		fprint(2, "devdraw: gl error %#x: video by memdraw from now on\n", i);
+		yprog.p = 0;
+		return 0;
+	}
+	gpuwrote(gd, r);
+	return 1;
+}
+
+int
+hwyuv(Memyuvparam *p, Rectangle r)
+{
+	int done, win;
+
+	if(!glinit())
+		return 0;
+	acq();
+	done = on && glyuv(p, r);
+	win = done && winheld(p->dst);
+	if(win){
+		glFlush();
+		glpending = 1;
+	}
+	rel();
+	if(done && !win)
+		tridone(p->dst, r);
+	return done;
 }
 
 int

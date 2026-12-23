@@ -18,6 +18,7 @@ OFILES=\
 	hwdraw.$O\
 	hwbufcopy.$O\
 	hwtri.$O\
+	hwyuv.$O\
 	iprint.$O\
 	line.$O\
 	load.$O\
@@ -34,6 +35,8 @@ OFILES=\
 	unload-stub.$O\
 	wide.$O\
 	write.$O\
+	yuv.$O\
+	yuv-stub.$O\
 
 HFILES=\
 	$PLAN9/include/draw.h\
